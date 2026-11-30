@@ -42,7 +42,7 @@ func addDiscovery(s *mcp.Server, client jev.Client, defaults jev.Options) {
 		return toolResult(result), nil
 	})
 	addTool(s, &mcp.Tool{
-		Name: "models", Title: "Decide model catalog", Description: "Explicitly query the configured provider's native model catalog with its configured credential. Supported on official/custom, DigitalOcean, and OpenRouter Decisions routes. Sends a GET, not billable inference; never changes provider or settings. Aliases and catalog access do not prove inference availability for every model/account tier.",
+		Name: "models", Title: "Decide model catalog", Description: "Query the configured provider's native model catalog with its configured credential. Check capabilities.models for support. Catalogs can include models that do not serve decisions. Sends a GET, not billable inference; never changes provider or settings.",
 		InputSchema: jev.Object{"type": "object", "properties": jev.Object{}, "additionalProperties": false},
 		OutputSchema: jev.Object{"type": "object", "anyOf": []any{
 			jev.Object{"required": []string{"models"}, "properties": jev.Object{"models": jev.Object{"type": "array", "items": jev.Object{"type": "object", "required": []string{"name"}, "properties": jev.Object{"name": jev.Object{"type": "string"}}}}}},

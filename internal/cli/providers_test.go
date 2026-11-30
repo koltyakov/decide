@@ -15,7 +15,7 @@ import (
 )
 
 func TestNewProviderConnectionLifecycle(t *testing.T) {
-	for _, name := range []string{"digitalocean", "cloudflare", "aimlapi", "clef", "openrouter"} {
+	for _, name := range []string{"digitalocean", "cloudflare", "aimlapi", "clef", "openrouter", "opencode", "opencode-go", "llmgateway", "ngrok"} {
 		t.Run(name, func(t *testing.T) {
 			client := testutil.Client(t)
 			provider, _ := jev.Lookup(name)

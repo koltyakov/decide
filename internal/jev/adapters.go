@@ -7,6 +7,10 @@ import (
 	"github.com/koltyakov/decide/internal/fault"
 )
 
+func checksMediaParts(provider string) bool {
+	return provider == "openrouter" || provider == "llmgateway" || provider == "opencode" || provider == "opencode-go"
+}
+
 // validateProvider checks state-independent provider rules. hasImages covers
 // assets, attachments, and native parts outside the state.
 func validateProvider(request Object, o Options, capabilities Capabilities, hasImages bool) error {
@@ -20,9 +24,14 @@ func validateProvider(request Object, o Options, capabilities Capabilities, hasI
 			if !content(q["instructions"], false) {
 				return bad("each question requires text or structured instructions")
 			}
-			if q["type"] == "score" && len(q["criteria"].([]any)) < 2 {
-				return bad("score requires at least two criteria levels")
+		}
+		if o.Provider == "cloudflare" {
+			if _, ok := q["instructions"]; !ok {
+				return bad("each question requires an instructions field")
 			}
+		}
+		if (o.Provider == "aimlapi" || o.Provider == "cloudflare" || o.Provider == "llmgateway") && q["type"] == "score" && len(q["criteria"].([]any)) < 2 {
+			return bad("score requires at least two criteria levels")
 		}
 	}
 	if hasImages {
@@ -33,7 +42,8 @@ func validateProvider(request Object, o Options, capabilities Capabilities, hasI
 	if o.LongContext && !capabilities.LongContext {
 		return bad("the TypeSafe --long-context opt-in is not supported; this provider has its own context limit")
 	}
-	if o.Provider == "digitalocean" || o.Provider == "cloudflare" || o.Provider == "aimlapi" || o.Provider == "openrouter" {
+	switch o.Provider {
+	case "digitalocean", "cloudflare", "aimlapi", "openrouter", "opencode", "opencode-go", "llmgateway", "ngrok":
 		if value, exists := request["images"]; exists {
 			images, ok := value.([]any)
 			if o.Provider != "aimlapi" || !ok || len(images) > 0 {

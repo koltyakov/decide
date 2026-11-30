@@ -14,7 +14,7 @@ func (c Client) Describe(options Options) (Object, error) {
 		questions = append(questions, "box")
 	}
 	return Object{
-		"provider": o.Provider, "family": provider.Family, "model": o.Model,
+		"provider": o.Provider, "family": provider.FamilyFor(o.Model), "model": o.Model,
 		"capabilities": capabilities, "questionTypes": questions,
 		"permissions": Object{"experimentalImages": o.Images, "longContext": o.LongContext, "compression": o.Compression},
 		"available":   Object{"images": capabilities.Images != "none" && o.Images, "box": capabilities.Box && o.Images, "longContext": capabilities.LongContext && o.LongContext},

@@ -19,6 +19,10 @@ func TestProviderDefaultsAndRoutes(t *testing.T) {
 	t.Setenv("CLOUDFLARE_ACCOUNT_ID", strings.Repeat("a", 32))
 	for _, tt := range []struct{ name, model, endpoint, key, family string }{
 		{"digitalocean", "typesafe-jev-1.13.0", "https://inference.do-ai.run/v1/systemone", "DIGITALOCEAN_MODEL_ACCESS_KEY", "jev"},
+		{"opencode-go", "jev-1.14", "https://opencode.ai/inference/go/systemone/v1/systemone", "OPENCODE_API_KEY", "jev"},
+		{"opencode", "jev-1.14", "https://opencode.ai/inference/systemone/v1/systemone", "OPENCODE_API_KEY", "jev"},
+		{"llmgateway", "jev-latest", "https://api.llmgateway.io/v1/systemone", "LLM_GATEWAY_API_KEY", "jev"},
+		{"ngrok", "jev-latest", "https://gateway.ngrok.ai/v1/systemone", "NGROK_AI_GATEWAY_API_KEY", "jev"},
 		{"aimlapi", "typesafe/jev", "https://api.aimlapi.com/v1/decisions", "AIMLAPI_KEY", "jev"},
 		{"cloudflare", "typesafe/jev", "https://api.cloudflare.com/client/v4/accounts/" + strings.Repeat("a", 32) + "/ai/run", "CLOUDFLARE_API_TOKEN", "jev"},
 		{"clef", "clef-flash", "https://api.cloudflare.com/client/v4/accounts/" + strings.Repeat("a", 32) + "/ai/run/@cf/cloudflare/clef-flash", "CLOUDFLARE_API_TOKEN", "clef"},
@@ -41,7 +45,7 @@ func TestProviderDefaultsAndRoutes(t *testing.T) {
 }
 
 func TestNewProviderRequestsAndKeys(t *testing.T) {
-	for _, name := range []string{"digitalocean", "aimlapi", "cloudflare", "clef"} {
+	for _, name := range []string{"digitalocean", "aimlapi", "cloudflare", "clef", "opencode", "opencode-go", "llmgateway", "ngrok"} {
 		t.Run(name, func(t *testing.T) {
 			client := testutil.Client(t)
 			provider, _ := jev.Lookup(name)
@@ -83,6 +87,61 @@ func TestNewProviderRequestsAndKeys(t *testing.T) {
 				t.Fatal("native response fields changed", result)
 			}
 		})
+	}
+}
+
+func TestDecisionModelContracts(t *testing.T) {
+	client := testutil.Client(t)
+	for _, tc := range []struct{ provider, model, family string }{
+		{"opencode", "jev-1.13-free", "jev"},
+		{"opencode-go", "gpt-6-luna-decision", "gpt-luna"},
+		{"opencode-go", "gemini-decision-1", "gemini-decision"},
+		{"openrouter", "openai/gpt-6-luna-decisions", "gpt-luna"},
+		{"openrouter", "microsoft/microsoft-decision-1.1", "decision"},
+	} {
+		options := jev.Options{Provider: tc.provider, Model: tc.model, Images: true}
+		report, err := client.Describe(options)
+		if err != nil || report["family"] != tc.family || report["available"].(jev.Object)["box"] != false {
+			t.Fatalf("%+v: report=%v error=%v", tc, report, err)
+		}
+		for _, part := range []string{"image_url", "input_audio", "video_url", "file"} {
+			request := jev.Question("noul", []any{jev.Object{"type": part, part: jev.Object{"url": "https://example.org/private"}}}, "Q?", nil)
+			if _, err := jev.Prepare(request, options); fault.Code(err) != fault.Usage {
+				t.Fatalf("%+v accepted unsupported media %s", tc, part)
+			}
+		}
+	}
+	for _, model := range []string{"jev-1.13-free", "jev-1.13", "gpt-6-luna"} {
+		if _, err := client.Describe(jev.Options{Provider: "opencode-go", Model: model}); fault.Code(err) != fault.Usage {
+			t.Fatal("Go accepted an unavailable model", model, err)
+		}
+	}
+}
+
+func TestCloudflareBetaImages(t *testing.T) {
+	png := testutil.PNG(t, 256, 256)
+	asset := jev.Attachment{Reference: "photo-reference", Data: png, Format: "png"}
+	options := jev.Options{Provider: "cloudflare", Endpoint: "https://example.org", Attachments: []jev.Attachment{asset}}
+	request := jev.Question("noul", asset.Reference, "Is the photo blue?", nil)
+	if _, err := jev.Prepare(request, options); fault.Code(err) != fault.Usage {
+		t.Fatal("image accepted without opt-in")
+	}
+	options.Images = true
+	prepared, err := jev.Prepare(request, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(png)
+	summary, _ := json.Marshal(prepared.Summary())
+	if bytes.Contains(summary, []byte(encoded)) || !bytes.Contains(summary, []byte("[omitted:")) {
+		t.Fatal("wrapped asset missing from summary or not redacted")
+	}
+	input := prepared.Preview()["request"].(jev.Object)["input"].(jev.Object)
+	if input["assets"].(jev.Object)[asset.Reference].(jev.Object)["data_base64"] != encoded {
+		t.Fatal("wrapped image bytes changed")
+	}
+	if _, err := jev.Prepare(jev.Question("box", asset.Reference, "The mug", nil), options); fault.Code(err) != fault.Usage {
+		t.Fatal("Cloudflare Jev accepted Box")
 	}
 }
 
@@ -153,7 +212,7 @@ func TestUnsupportedProviderFeaturesFailBeforeNetwork(t *testing.T) {
 	}
 	var calls atomic.Int32
 	s := testutil.API(t, func(_ http.ResponseWriter, _ *http.Request) { calls.Add(1) })
-	for _, provider := range []string{"digitalocean", "cloudflare", "clef", "vercel"} {
+	for _, provider := range []string{"digitalocean", "opencode", "opencode-go", "ngrok", "clef", "vercel"} {
 		for _, kind := range []string{"noul", "box"} {
 			_, err = client.Evaluate(context.Background(), jev.Question(kind, "photo-reference", "Q?", nil), jev.Options{Provider: provider, Endpoint: s.URL, Images: true, Attachments: []jev.Attachment{image}})
 			if fault.Code(err) != fault.Usage {
@@ -161,7 +220,7 @@ func TestUnsupportedProviderFeaturesFailBeforeNetwork(t *testing.T) {
 			}
 		}
 	}
-	for _, provider := range []string{"digitalocean", "cloudflare", "clef", "aimlapi", "openrouter"} {
+	for _, provider := range []string{"digitalocean", "cloudflare", "clef", "aimlapi", "openrouter", "opencode", "opencode-go", "llmgateway", "ngrok"} {
 		_, err = client.Evaluate(context.Background(), jev.Question("noul", "state", "Q?", nil), jev.Options{Provider: provider, Endpoint: s.URL, LongContext: true})
 		if fault.Code(err) != fault.Usage {
 			t.Errorf("%s accepted TypeSafe long context: %v", provider, err)

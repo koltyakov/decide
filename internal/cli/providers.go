@@ -71,7 +71,7 @@ func (a *app) providers() *cobra.Command {
 			}
 			_, source, keyErr := client.Credentials.Get(o.Provider, provider.KeyEnv)
 			settings, configErr := client.Configuration(o)
-			status := jev.Object{"provider": o.Provider, "family": provider.Family, "capabilities": provider.CapabilitiesFor(settings.Model), "endpoint": settings.Endpoint, "model": settings.Model, "keyAvailable": keyErr == nil, "keySource": source, "keyEnvironment": provider.KeyEnv, "store": client.Credentials.Path, "ready": configErr == nil && keyErr == nil}
+			status := jev.Object{"provider": o.Provider, "family": provider.FamilyFor(settings.Model), "capabilities": provider.CapabilitiesFor(settings.Model), "endpoint": settings.Endpoint, "model": settings.Model, "keyAvailable": keyErr == nil, "keySource": source, "keyEnvironment": provider.KeyEnv, "store": client.Credentials.Path, "ready": configErr == nil && keyErr == nil}
 			if configErr != nil {
 				status["configurationError"] = configErr.Error()
 			}

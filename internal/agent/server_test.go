@@ -249,7 +249,7 @@ func TestDiscoveryIsOfflineWithoutCredentials(t *testing.T) {
 }
 
 func TestModelCatalogAndTrustBoundaries(t *testing.T) {
-	for _, provider := range []string{"official", "digitalocean", "openrouter", "aimlapi"} {
+	for _, provider := range []string{"official", "digitalocean", "openrouter", "aimlapi", "opencode", "opencode-go", "llmgateway"} {
 		t.Run(provider, func(t *testing.T) {
 			client := testutil.Client(t)
 			var calls atomic.Int32
@@ -266,10 +266,19 @@ func TestModelCatalogAndTrustBoundaries(t *testing.T) {
 					}
 					testutil.Reply(t, w, jev.Object{"data": []any{jev.Object{"id": "native-id"}}, "native": true})
 				}
+				if provider == "opencode-go" && r.URL.Path != "/inference/go/v1/models" || provider == "opencode" && r.URL.Path != "/inference/v1/models" {
+					t.Error("wrong OpenCode catalog path", r.URL.Path)
+				}
 			})
 			endpoint := api.URL + "/v1/systemone"
 			if provider == "openrouter" {
 				endpoint = api.URL + "/api/alpha/decisions"
+			}
+			if provider == "opencode" {
+				endpoint = api.URL + "/inference/systemone/v1/systemone"
+			}
+			if provider == "opencode-go" {
+				endpoint = api.URL + "/inference/go/systemone/v1/systemone"
 			}
 			ctx, cs := protocolSession(t, client, jev.Options{Provider: provider, Endpoint: endpoint})
 			result, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "models", Arguments: jev.Object{}})

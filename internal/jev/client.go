@@ -53,7 +53,13 @@ func (p *Prepared) Preview() Object {
 // Sizes and every other request member are unchanged.
 func (p *Prepared) Summary() Object {
 	preview := p.Preview()
-	preview["request"] = omitImageData(p.payload)
+	if p.options.Provider == "cloudflare" {
+		envelope := maps.Clone(p.payload)
+		envelope["input"] = omitImageData(envelope["input"].(map[string]any))
+		preview["request"] = envelope
+	} else {
+		preview["request"] = omitImageData(p.payload)
+	}
 	return preview
 }
 
@@ -158,8 +164,8 @@ func newRecipe(payload Object, options Options) (*Recipe, error) {
 	capabilities := provider.CapabilitiesFor(o.Model)
 	questions := payload["questions"].(map[string]any)
 	images := payload["assets"] != nil || len(o.Attachments) > 0
-	if o.Provider == "openrouter" {
-		native, err := questionImages(questions)
+	if checksMediaParts(o.Provider) {
+		native, err := questionImages(questions, o.Provider, capabilities.Images)
 		if err != nil {
 			return nil, err
 		}
@@ -169,7 +175,7 @@ func newRecipe(payload Object, options Options) (*Recipe, error) {
 		return nil, err
 	}
 	rules := imageRules{inline: capabilities.Images == "base64" || capabilities.Images == "parts", minimum: 280}
-	if o.Provider == "aimlapi" {
+	if o.Provider == "aimlapi" || o.Provider == "cloudflare" {
 		rules.minimum = 256
 	}
 	if o.Provider == "openrouter" {
@@ -195,8 +201,8 @@ func newRecipe(payload Object, options Options) (*Recipe, error) {
 // prepare encodes state, which the caller has copied and validated.
 func (r *Recipe) prepare(state any) (*Prepared, error) {
 	images := r.images
-	if r.options.Provider == "openrouter" {
-		native, err := nativeImages(state)
+	if checksMediaParts(r.options.Provider) {
+		native, err := nativeImages(state, r.options.Provider, r.capabilities.Images)
 		if err != nil {
 			return nil, err
 		}
@@ -309,16 +315,9 @@ func (c Client) Models(ctx context.Context, options Options) (Object, error) {
 	if !provider.Capabilities.Models {
 		return nil, fault.New(fault.Usage, "model discovery is not supported by this provider")
 	}
-	catalogEndpoint := ""
-	if o.Provider == "openrouter" {
-		if !strings.HasSuffix(o.Endpoint, "/alpha/decisions") {
-			return nil, fault.New(fault.Usage, "OpenRouter model discovery requires an endpoint ending in /alpha/decisions")
-		}
-		catalogEndpoint = strings.TrimSuffix(o.Endpoint, "/alpha/decisions") + "/v1/models?output_modalities=decisions"
-	} else if !strings.HasSuffix(o.Endpoint, "/systemone") {
-		return nil, fault.New(fault.Usage, "model discovery requires an endpoint ending in /systemone")
-	} else {
-		catalogEndpoint = strings.TrimSuffix(o.Endpoint, "/systemone") + "/models"
+	catalogEndpoint, listField, idField, err := catalogRoute(o)
+	if err != nil {
+		return nil, err
 	}
 	key, err := c.key(o.Provider, keyEnv)
 	if err != nil {
@@ -329,10 +328,6 @@ func (c Client) Models(ctx context.Context, options Options) (Object, error) {
 	result, err := c.send(ctx, http.MethodGet, catalogEndpoint, headers, nil)
 	if err != nil {
 		return nil, err
-	}
-	listField, idField := "models", "name"
-	if o.Provider == "digitalocean" || o.Provider == "openrouter" {
-		listField, idField = "data", "id"
 	}
 	models, ok := result[listField].([]any)
 	if !ok {
@@ -345,6 +340,24 @@ func (c Client) Models(ctx context.Context, options Options) (Object, error) {
 		}
 	}
 	return result, nil
+}
+
+func catalogRoute(o Options) (endpoint, list, id string, err error) {
+	suffix, path := "/systemone", "/models"
+	list, id = "data", "id"
+	switch o.Provider {
+	case "opencode", "opencode-go":
+		suffix, path = "/systemone/v1/systemone", "/v1/models"
+	case "openrouter":
+		suffix, path = "/alpha/decisions", "/v1/models?output_modalities=decisions"
+	case "official", "custom":
+		list, id = "models", "name"
+	}
+	base, ok := strings.CutSuffix(o.Endpoint, suffix)
+	if !ok {
+		return "", "", "", fault.New(fault.Usage, o.Provider+" model discovery requires an endpoint ending in "+suffix)
+	}
+	return base + path, list, id, nil
 }
 
 // Preload resolves the recipe's credential once, so a batch doesn't reread the

@@ -4,7 +4,7 @@
   <img src="./assets/logo.png" alt="Decide logo" width="220" />
 </p>
 
-Jev's native decision API in a Go CLI and MCP server. Give coding agents typed decisions for classification, routing, verification, and rubric scoring, or use the same commands in shell workflows.
+A Go CLI and MCP server for typed decisions. Classify, route, verify, or score evidence with TypeSafe Jev, GPT 6 Luna Decision, Gemini Decision 1, and other compatible decision models.
 
 The command is `decide`. Inputs and answers keep Jev's native vocabulary and response format. Independent community project, not affiliated with TypeSafe AI.
 
@@ -72,7 +72,7 @@ decide capabilities
 
 `connect` uses an environment or saved key, or prompts for one. It verifies the connection before saving; failed verification leaves saved settings untouched. Keep keys out of command arguments and agent chat.
 
-The official default is `jev-latest`. OpenRouter, AI/ML API, Vercel, DigitalOcean, Cloudflare, and custom native endpoints are also supported. Model versions and image support differ by provider; Clef is a separate model family. See [providers, keys, and model support](docs/providers.md).
+Decide defaults to TypeSafe's `jev-latest`. Run `decide providers list` to see other providers. To choose a model when connecting, pass `--model MODEL_ID`. The [provider guide](docs/providers.md) lists model IDs, credentials, and which models support images and Box.
 
 Use `decide providers use PROVIDER` to change the saved default. `status` and `capabilities` inspect local configuration, not live availability. Official connection checks use model discovery; some other providers require a small billable decision.
 

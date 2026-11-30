@@ -25,6 +25,9 @@ func TestProviders(t *testing.T) {
 			client := testutil.Client(t)
 			request := jev.Question("noul", jev.Object{"message": "today", "id": json.Number("9007199254740993")}, "Urgent?", nil)
 			request["model"] = "request-model"
+			if provider == "opencode-go" || provider == "opencode" {
+				request["model"] = "gemini-decision-1"
+			}
 			if provider == "clef" {
 				request["model"] = "clef"
 			}

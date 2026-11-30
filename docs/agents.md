@@ -66,7 +66,7 @@ OpenCode V2:
 
 For image support, add `--experimental-images` to the process arguments, not the tool call. `--long-context` and `--compression gzip|x-gzip|zstd` are also process options for supporting providers. `install-mcp` retains these options in the generated command. Credentials come from the saved store or inherited provider environment. Never put a key in the command array. The generated integration pins the credential file's absolute path, so the server's working directory does not change credential lookup.
 
-Provider defaults follow current documented Jev versions: official `jev-latest`, OpenRouter `~typesafe/jev-latest`, AI/ML API `typesafe/jev`, and Vercel `typesafe-ai/jev-1.14.0`. Saved/request model pins remain authoritative. DigitalOcean and Cloudflare Jev are not assumed to expose the newest features; Clef is a separate model family. See [provider contracts and versions](providers.md).
+The default provider is TypeSafe with `jev-latest`. For a server configured with `opencode-go` or `opencode`, pass `model: "gemini-decision-1"` or `model: "gpt-6-luna-decision"` to a decision tool, or omit it to use the configured model (default `jev-1.14`). `capabilities` reports the selected model's family. See [provider contracts and versions](providers.md).
 
 ## MCP tool contract
 
@@ -86,7 +86,7 @@ Decision output schemas describe native `answers` or a `dryRun` preview and reta
 
 `capabilities` reports `provider`, `family`, `model`, published `capabilities`, supported `questionTypes`, process `permissions`, enabled `available` image/Box/long-context features, and local `limits`. `verified` is always false. A model argument inspects a pin within the configured provider without saving it. It does not load a key, expose credential paths or endpoints, probe an account, or predict server context fit. Use it before constructing requests for provider-specific features.
 
-`models` makes an explicit authenticated GET on official/custom, DigitalOcean, or OpenRouter Decisions routes and retains the native catalog shape. Unsupported providers fail locally. Discovery does not change provider, endpoint, or saved settings, and catalog access does not prove inference availability for every listed model/account tier.
+`models` makes an authenticated GET when `capabilities.models` is true and retains the native catalog shape. OpenCode's catalogs include chat and embedding models; look for `type: decision`. Unsupported providers fail locally. Discovery does not change settings or verify inference access.
 
 Optional `policy` is one object, or an array of up to 64 objects to gate several answers, with `answer`, `atLeast`, `atMost`, `is` (a key or array of keys), and `minConfidence`. Members are matched exactly. All supplied rules of all policies must pass; a multi-question request requires an explicit `answer` in each policy. Gate rejection is a valid response, not a tool error: `_decide.gate.passed: false` for one policy, or `_decide.passed: false` with ordered `_decide.gates` for an array. Missing confidence fails closed. `dryRun: true` returns a local preflight preview with no API call or key requirement. Inline image bytes in the preview are replaced by their size. See [workflow rules](workflows.md).
 
@@ -102,7 +102,7 @@ Inline asset example:
 }
 ```
 
-The same asset input works on official/custom, AI/ML API, and OpenRouter. Official/custom forward native assets; AI/ML API uses inline assets; OpenRouter converts references to inline `image_url` parts, including inside instructions and criteria. Unsupported providers reject the request before an API call. Native OpenRouter data-URL image parts can also be supplied in literal state or question content; they cannot bypass opt-in or limits, and remote URLs are never fetched. AI/ML API requires instructions on each question and at least two Score levels, even though the shared native schemas allow broader shapes.
+The same asset input works on official/custom, AI/ML API, Cloudflare Jev, LLM Gateway, and supported OpenRouter Jev models. Cloudflare nests assets under `input`; OpenRouter converts references to inline `image_url` parts. Unsupported providers reject the request before an API call. See [provider contracts](providers.md) for required question fields and image limits.
 
 Tool discovery and initialization do not require a key or send an API request. Calls validate input, policy, and experimental permissions before contacting the provider. The process and saved provider connection control endpoint selection, compression, and experimental permissions. Models may be overridden by a decision or capabilities argument. Configure a connection outside chat using `decide providers connect PROVIDER`; never ask an agent to read a credential value.
 

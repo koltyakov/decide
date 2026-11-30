@@ -15,7 +15,10 @@ import (
 type Provider struct {
 	Endpoint, KeyEnv, Model string
 	Family                  string
-	Capabilities            Capabilities
+	// modelFamilies is set for mixed-family routes with a published decision catalog.
+	modelFamilies map[string]string
+	otherFamily   string // open catalogs accept additional model pins
+	Capabilities  Capabilities
 }
 
 // Capabilities describes the native System One contract, not unrelated media APIs.
@@ -28,13 +31,30 @@ type Capabilities struct {
 }
 
 var providers = map[string]Provider{
-	"official":     {Endpoint: "https://api.typesafe.ai/v1/systemone", KeyEnv: "TYPESAFE_API_KEY", Model: "jev-latest", Family: "jev", Capabilities: Capabilities{Images: "multipart", Box: true, LongContext: true, Models: true, Compression: []string{"gzip", "x-gzip", "zstd"}}},
-	"vercel":       {Endpoint: "https://ai-gateway.vercel.sh/v4/ai/evaluation-model", KeyEnv: "AI_GATEWAY_API_KEY", Model: "typesafe-ai/jev-1.14.0", Family: "jev", Capabilities: Capabilities{Images: "none"}},
-	"openrouter":   {Endpoint: "https://openrouter.ai/api/alpha/decisions", KeyEnv: "OPENROUTER_API_KEY", Model: "~typesafe/jev-latest", Family: "jev", Capabilities: Capabilities{Images: "parts", Box: true, Models: true}},
+	"official": {Endpoint: "https://api.typesafe.ai/v1/systemone", KeyEnv: "TYPESAFE_API_KEY", Model: "jev-latest", Family: "jev", Capabilities: Capabilities{Images: "multipart", Box: true, LongContext: true, Models: true, Compression: []string{"gzip", "x-gzip", "zstd"}}},
+	"vercel":   {Endpoint: "https://ai-gateway.vercel.sh/v4/ai/evaluation-model", KeyEnv: "AI_GATEWAY_API_KEY", Model: "typesafe-ai/jev-1.14.0", Family: "jev", Capabilities: Capabilities{Images: "none"}},
+	"openrouter": {
+		Endpoint: "https://openrouter.ai/api/alpha/decisions", KeyEnv: "OPENROUTER_API_KEY", Model: "~typesafe/jev-latest", Family: "jev",
+		modelFamilies: map[string]string{"~typesafe/jev-latest": "jev", "typesafe/jev": "jev", "typesafe/jev-1.13": "jev", "typesafe/jev-1.14": "jev",
+			"google/gemini-decision-1": "gemini-decision", "openai/gpt-6-luna-decisions": "gpt-luna", "cloudflare/clef": "clef", "cloudflare/clef-flash": "clef", "cloudflare/clef-omni": "clef"},
+		otherFamily: "decision", Capabilities: Capabilities{Images: "parts", Box: true, Models: true},
+	},
+	"opencode": {
+		Endpoint: "https://opencode.ai/inference/systemone/v1/systemone", KeyEnv: "OPENCODE_API_KEY", Model: "jev-1.14", Family: "jev",
+		modelFamilies: map[string]string{"jev-1.14": "jev", "jev-1.13": "jev", "jev-1.13-free": "jev", "gemini-decision-1": "gemini-decision", "gpt-6-luna-decision": "gpt-luna"},
+		Capabilities:  Capabilities{Images: "none", Models: true},
+	},
+	"opencode-go": {
+		Endpoint: "https://opencode.ai/inference/go/systemone/v1/systemone", KeyEnv: "OPENCODE_API_KEY", Model: "jev-1.14", Family: "jev",
+		modelFamilies: map[string]string{"jev-1.14": "jev", "gemini-decision-1": "gemini-decision", "gpt-6-luna-decision": "gpt-luna"},
+		Capabilities:  Capabilities{Images: "none", Models: true},
+	},
+	"ngrok":        {Endpoint: "https://gateway.ngrok.ai/v1/systemone", KeyEnv: "NGROK_AI_GATEWAY_API_KEY", Model: "jev-latest", Family: "jev", Capabilities: Capabilities{Images: "none"}},
+	"llmgateway":   {Endpoint: "https://api.llmgateway.io/v1/systemone", KeyEnv: "LLM_GATEWAY_API_KEY", Model: "jev-latest", Family: "jev", Capabilities: Capabilities{Images: "base64", Box: true, Models: true}},
 	"digitalocean": {Endpoint: "https://inference.do-ai.run/v1/systemone", KeyEnv: "DIGITALOCEAN_MODEL_ACCESS_KEY", Model: "typesafe-jev-1.13.0", Family: "jev", Capabilities: Capabilities{Images: "none", Models: true}},
 	"aimlapi":      {Endpoint: "https://api.aimlapi.com/v1/decisions", KeyEnv: "AIMLAPI_KEY", Model: "typesafe/jev", Family: "jev", Capabilities: Capabilities{Images: "base64", Box: true}},
 	"custom":       {KeyEnv: "DECIDE_API_KEY", Model: "jev-latest", Family: "custom", Capabilities: Capabilities{Images: "multipart", Box: true, LongContext: true, Models: true, Compression: []string{"gzip", "x-gzip", "zstd"}}},
-	"cloudflare":   {KeyEnv: "CLOUDFLARE_API_TOKEN", Model: "typesafe/jev", Family: "jev", Capabilities: Capabilities{Images: "none"}},
+	"cloudflare":   {KeyEnv: "CLOUDFLARE_API_TOKEN", Model: "typesafe/jev", Family: "jev", Capabilities: Capabilities{Images: "base64"}},
 	"clef":         {KeyEnv: "CLOUDFLARE_API_TOKEN", Model: "clef-flash", Family: "clef", Capabilities: Capabilities{Images: "none"}},
 }
 
@@ -111,11 +131,14 @@ func (o Options) resolve(request Object) (Options, string, error) {
 	if !nonempty(o.Model) {
 		return o, "", fault.New(fault.Usage, "model must be a non-empty string")
 	}
+	if p.FamilyFor(o.Model) == "" {
+		return o, "", fault.New(fault.Usage, o.Provider+" decision model must be one of: "+strings.Join(slices.Sorted(maps.Keys(p.modelFamilies)), ", "))
+	}
 	if o.Provider == "cloudflare" && (o.Model != "typesafe/jev" || strings.Contains(o.Endpoint, "/ai/run/@cf/cloudflare/clef")) {
 		return o, "", fault.New(fault.Usage, "cloudflare targets Jev as typesafe/jev; for clef or clef-flash use --provider clef")
 	}
-	if o.Provider == "clef" && o.Model != "clef" && o.Model != "clef-flash" {
-		return o, "", fault.New(fault.Usage, "clef supports only clef and clef-flash; for Jev use --provider cloudflare")
+	if o.Provider == "clef" && o.Model != "clef" && o.Model != "clef-flash" && o.Model != "clef-omni" {
+		return o, "", fault.New(fault.Usage, "clef supports clef, clef-flash, and clef-omni; for Jev use --provider cloudflare")
 	}
 	if o.Endpoint == "" {
 		o.Endpoint = envEndpoint(o.Provider)
@@ -146,14 +169,27 @@ func (o Options) resolve(request Object) (Options, string, error) {
 	return o, p.KeyEnv, nil
 }
 
+func (p Provider) FamilyFor(model string) string {
+	if p.modelFamilies != nil {
+		if family, ok := p.modelFamilies[model]; ok {
+			return family
+		}
+		return p.otherFamily
+	}
+	return p.Family
+}
+
 // CapabilitiesFor keeps a pinned older model from inheriting newer model features.
 func (p Provider) CapabilitiesFor(model string) Capabilities {
 	c := p.Capabilities
+	if p.FamilyFor(model) != "jev" && p.modelFamilies != nil {
+		c.Images, c.Box = "none", false
+	}
 	if c.Compression == nil {
 		c.Compression = []string{}
 	}
 	switch model {
-	case "jev-1.13", "jev-1.13.0", "typesafe/jev-1.13", "typesafe-ai/jev-1.13.0", "typesafe-jev-1.13.0":
+	case "jev-1.13", "jev-1.13.0", "typesafe/jev-1.13", "typesafe/jev-1.13.0", "typesafe-ai/jev-1.13.0", "typesafe-jev-1.13.0":
 		c.Box = false
 	}
 	return c

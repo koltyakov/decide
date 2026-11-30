@@ -15,7 +15,7 @@ Images and Box are experimental contracts. On official/custom routes they requir
 
 The official compression contract is exposed as `--compression none|gzip|x-gzip|zstd` on official/custom routes. Both compressed and uncompressed bodies must fit 32 MiB, and zstd's window must not exceed 8 MiB. MCP receives this setting only through server startup options. Model catalogs are available through the CLI and MCP `models`; offline local capability inspection is client functionality, not an upstream API endpoint.
 
-Provider contracts and current model identifiers are linked in [provider references](providers.md), including DigitalOcean, Cloudflare Jev, AI/ML API, OpenRouter, Vercel, and the separate Clef model family. Tests exercise these translations against fake responses, not live credentials. A new Jev version on one provider does not imply feature parity on every gateway. Model discovery is available for official/custom, DigitalOcean, and OpenRouter Decisions catalogs; documented version pins may be accepted without appearing in a catalog.
+The [provider references](providers.md) list the native decision endpoints, model IDs, catalog formats, and verification methods checked November 29, 2026. OpenCode Go and Console serve Jev, GPT 6 Luna Decision, and Gemini Decision 1 on System One. An OpenCode model ID is not interchangeable with an OpenRouter ID. Tests exercise these contracts against local fake APIs.
 
 The CLI and MCP use native `state`, `instructions`, `criteria`, `questions`, and `assets`, with `systemone` for complete requests. Provider connections, preflight, batch processing, and optional `_decide` policy metadata are client functionality, not additional TypeSafe API fields.
 

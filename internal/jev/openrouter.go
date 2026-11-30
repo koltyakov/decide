@@ -11,20 +11,20 @@ import (
 
 var openRouterRules = imageRules{inline: true, minimum: 256, minPixels: 78400}
 
-func openRouterImage(data, format string) error {
+func validateDataURLImage(data, format string, rules imageRules) error {
 	if len(data) > base64.StdEncoding.EncodedLen(MaxImageBytes) || strings.ContainsAny(data, "\r\n\t ") {
-		return fault.New(fault.Usage, "OpenRouter images require standard padded base64, at most 16 MiB decoded")
+		return fault.New(fault.Usage, "image data URLs require standard padded base64, at most 16 MiB decoded")
 	}
 	b, err := base64.StdEncoding.Strict().DecodeString(data)
 	if err != nil {
-		return fault.New(fault.Usage, "invalid OpenRouter image base64")
+		return fault.New(fault.Usage, "invalid image data URL base64")
 	}
-	info, err := checkImage(b, openRouterRules)
+	info, err := checkImage(b, rules)
 	if err != nil {
 		return err
 	}
 	if format != info.format {
-		return fault.New(fault.Usage, "OpenRouter image data URL MIME type does not match its bytes")
+		return fault.New(fault.Usage, "image data URL MIME type does not match its bytes")
 	}
 	return nil
 }
@@ -33,9 +33,9 @@ func imagePart(format, data string) Object {
 	return Object{"type": "image_url", "image_url": Object{"url": "data:image/" + format + ";base64," + data}}
 }
 
-// nativeImages validates OpenRouter image parts inside one content value.
+// nativeImages validates gateway media parts inside one content value.
 // Remote URLs are never fetched, and parts cannot bypass image opt-in or limits.
-func nativeImages(value any) (bool, error) {
+func nativeImages(value any, provider, imageMode string) (bool, error) {
 	found := false
 	var visit func(any) error
 	visit = func(value any) error {
@@ -47,19 +47,29 @@ func nativeImages(value any) (bool, error) {
 				}
 			}
 		case map[string]any:
+			if imageMode == "none" {
+				switch v["type"] {
+				case "image_url", "input_audio", "video_url", "file":
+					return fault.New(fault.Usage, provider+": Decide supports text and structured decisions only on this route")
+				}
+			}
 			if v["type"] == "image_url" {
 				found = true
 				part, ok := v["image_url"].(map[string]any)
 				if !ok {
-					return fault.New(fault.Usage, "OpenRouter image_url must contain an inline PNG/JPEG data URL")
+					return fault.New(fault.Usage, "image_url must contain an inline PNG/JPEG data URL")
 				}
 				url, _ := part["url"].(string)
 				for _, candidate := range []string{"png", "jpeg"} {
 					if data, ok := strings.CutPrefix(url, "data:image/"+candidate+";base64,"); ok {
-						return openRouterImage(data, candidate)
+						rules := openRouterRules
+						if provider == "llmgateway" {
+							rules = imageRules{minimum: 280}
+						}
+						return validateDataURLImage(data, candidate, rules)
 					}
 				}
-				return fault.New(fault.Usage, "OpenRouter Jev image_url must be an inline PNG/JPEG data URL; remote URLs are not fetched")
+				return fault.New(fault.Usage, "image_url must be an inline PNG/JPEG data URL; remote URLs are not fetched")
 			}
 			for _, item := range v {
 				if err := visit(item); err != nil {
@@ -75,22 +85,21 @@ func nativeImages(value any) (bool, error) {
 
 // questionImages validates native parts in instructions and criterion values.
 // Option names are keys, not media content or image-part attributes.
-func questionImages(questions any) (bool, error) {
+func questionImages(questions Object, provider, imageMode string) (bool, error) {
 	found := false
-	for _, value := range questionValues(questions) {
-		var items []any
-		switch criteria := value.(type) {
+	for _, spec := range questions {
+		q := spec.(map[string]any)
+		items := []any{q["instructions"]}
+		switch criteria := q["criteria"].(type) {
 		case map[string]any:
 			for _, item := range criteria {
 				items = append(items, item)
 			}
 		case []any:
-			items = criteria
-		default:
-			items = []any{value}
+			items = append(items, criteria...)
 		}
 		for _, item := range items {
-			ok, err := nativeImages(item)
+			ok, err := nativeImages(item, provider, imageMode)
 			if err != nil {
 				return false, err
 			}
