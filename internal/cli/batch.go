@@ -10,7 +10,6 @@ import (
 	"maps"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/koltyakov/decide/internal/decision"
@@ -42,7 +41,7 @@ func (a *app) batch() *cobra.Command {
 	cmd.Flags().StringVar(&states, "states", "-", "JSONL states file or - for stdin; each line is a native state value")
 	cmd.Flags().IntVar(&jobs, "jobs", 1, "maximum records in flight, 1 to 16; output stays in input order")
 	cmd.Flags().IntVar(&fromIndex, "from-index", 0, "skip records before this zero-based index, to resume a batch")
-	cmd.Flags().StringVar(&onlyFailed, "only-failed", "", "prior batch JSONL output file; rerun its selected failures and report indices missing from --states")
+	cmd.Flags().StringVar(&onlyFailed, "only-failed", "", "prior batch JSONL output file; rerun indices whose last result failed and report indices missing from --states")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		if args[0] == "-" {
 			return fault.New(fault.Usage, "batch requires a recipe file; stdin is reserved for JSONL states")
@@ -53,7 +52,7 @@ func (a *app) batch() *cobra.Command {
 		if fromIndex < 0 {
 			return fault.New(fault.Usage, "--from-index must not be negative")
 		}
-		if cmd.Flags().Changed("only-failed") && (strings.TrimSpace(onlyFailed) == "" || onlyFailed == "-") {
+		if onlyFailed == "-" {
 			return fault.New(fault.Usage, "--only-failed requires a file; stdin is reserved for JSONL states")
 		}
 		if flags.output != "json" || a.pretty {
@@ -217,8 +216,8 @@ func batchRecord(ctx context.Context, client jev.Client, recipe *jev.Recipe, pol
 	return row
 }
 
-// failedIndices reads prior batch output and returns the indices of failed
-// records. Rejected gates are valid results and are not selected.
+// failedIndices uses the last result per index across concatenated runs.
+// A successful response, including a rejected gate, clears a prior failure.
 func failedIndices(path string, fromIndex int) (map[int]bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -238,7 +237,12 @@ func failedIndices(path string, fromIndex int) (map[int]bool, error) {
 		} else if err != nil || row.Index == nil || row.OK == nil || *row.Index < 0 {
 			return nil, invalid
 		}
-		if !*row.OK && *row.Index >= fromIndex {
+		if *row.Index < fromIndex {
+			continue
+		}
+		if *row.OK {
+			delete(failed, *row.Index)
+		} else {
 			failed[*row.Index] = true
 		}
 	}

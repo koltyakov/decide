@@ -1,6 +1,6 @@
 # Agent integrations
 
-Install MCP with `decide install-mcp CLIENT`, the bundled skill with `decide install-skill CLIENT`, or both. Global is the default. `--project DIR` installs into an existing project instead. These commands follow Control's client layouts.
+Install MCP with `decide install-mcp CLIENT`, the bundled skill with `decide install-skill CLIENT`, or both. Omit `--project` for a global install or use `--project DIR` for an existing project. A blank `--project` is a usage error, including during skill refresh. These commands follow Control's client layouts.
 
 The bundled skill teaches CLI scenarios, native payloads, answer interpretation, and workflow controls. MCP setup and tool contracts belong here; connection setup, model versions, and capability differences are documented in [providers](providers.md).
 

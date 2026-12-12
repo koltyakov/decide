@@ -98,7 +98,9 @@ The default `--jobs 1` makes request spending serial and explicit. Values up to 
 
 The recipe is validated once, before any state is read: its questions, provider rules, image opt-in, and inline assets, with each inline image decoded once. A recipe error is a usage error (exit 2), not one failure per record. Each record then validates only its state and the asset references the recipe's questions don't already contain. A stored key is read once per batch. If it is missing, every record still reports the authentication failure.
 
-Records keep their original zero-based `index` when resuming. `--from-index N` skips earlier non-empty records. `--only-failed FILE` reads a prior batch output file and reruns only records with `ok: false`. A blank path or `-` is a usage error before any records run. If the states input ends before any of the selected indices, Decide emits the rows it processed, reports the missing indices, and exits 2. Indices below `--from-index` are excluded from this check. Rejected gates are valid results and are not rerun. Billing for interrupted or failed requests depends on the provider.
+Records keep their original zero-based `index` when resuming. `--from-index N` skips earlier non-empty records. `--only-failed FILE` reads prior batch output and selects indices whose **last** record in that file has `ok: false`. Concatenate runs oldest first. A later success, including a rejected gate, clears an earlier failure. Each selected index runs once, in the order of the original states.
+
+A blank `--only-failed` path or `-` is a usage error before any records run. If the states input ends before any of the selected indices, Decide emits the rows it processed, reports the missing indices, and exits 2. Indices below `--from-index` are excluded from this check. Billing for interrupted or failed requests depends on the provider.
 
 Cancellation stops starting records and reaches in-flight HTTP requests. Completed calls can still be billed; no interrupted request is automatically retried. An unreadable or oversized input line stops scanning with an input error, after any already processed rows.
 

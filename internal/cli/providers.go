@@ -12,9 +12,44 @@ import (
 	"golang.org/x/term"
 )
 
+// providerStatus reports local eligibility, not live authentication. List
+// omits the endpoint and store path even when the configuration is valid.
+func providerStatus(client jev.Client, o jev.Options, saved credentials.Connections, detail bool) jev.Object {
+	provider, _ := jev.Lookup(o.Provider)
+	settings, configErr := client.Configuration(o)
+	_, configured := saved.Providers[o.Provider]
+	status := jev.Object{
+		"provider": o.Provider, "family": provider.FamilyFor(settings.Model), "model": settings.Model,
+		"capabilities": provider.CapabilitiesFor(settings.Model), "configured": configured,
+		"keyEnvironment": provider.KeyEnv, "keyStored": saved.StoredKeys[o.Provider],
+		"keyAvailable": false, "keySource": "", "ready": false,
+	}
+	if detail {
+		status["store"] = client.Credentials.Path
+	} else {
+		status["defaultModel"] = provider.Model
+	}
+	if configErr != nil {
+		status["configurationError"] = configErr.Error()
+		return status
+	}
+	if detail {
+		status["endpoint"] = settings.Endpoint
+	}
+	_, source, err := client.Credentials.KeyFor(settings.CredentialTarget())
+	if err != nil {
+		status["keyError"] = err.Error()
+		return status
+	}
+	status["keySource"] = source
+	status["keyAvailable"] = true
+	status["ready"] = true
+	return status
+}
+
 func (a *app) providers() *cobra.Command {
 	root := &cobra.Command{Use: "providers", Short: "Connect API providers, select a default, and inspect connection status"}
-	root.AddCommand(&cobra.Command{Use: "list", Short: "List providers and key availability, without network calls", Args: noArgs, RunE: func(_ *cobra.Command, _ []string) error {
+	root.AddCommand(&cobra.Command{Use: "list", Short: "Check which providers have a saved key and which have a usable key for their endpoint, offline", Args: noArgs, RunE: func(_ *cobra.Command, _ []string) error {
 		client, err := a.client()
 		if err != nil {
 			return err
@@ -29,10 +64,13 @@ func (a *app) providers() *cobra.Command {
 		}
 		rows := []jev.Object{}
 		for _, name := range jev.ProviderNames() {
-			provider, _ := jev.Lookup(name)
-			_, source, keyErr := client.Credentials.Get(name, provider.KeyEnv)
-			_, configured := connections.Providers[name]
-			rows = append(rows, jev.Object{"provider": name, "family": provider.Family, "defaultModel": provider.Model, "capabilities": provider.CapabilitiesFor(provider.Model), "selected": name == resolved.Provider, "configured": configured, "keyAvailable": keyErr == nil, "keySource": source, "keyEnvironment": provider.KeyEnv})
+			o := jev.Options{Provider: name}
+			if name == resolved.Provider {
+				o = resolved
+			}
+			row := providerStatus(client, o, connections, false)
+			row["selected"] = name == resolved.Provider
+			rows = append(rows, row)
 		}
 		return a.print(jev.Object{"providers": rows})
 	}})
@@ -41,6 +79,9 @@ func (a *app) providers() *cobra.Command {
 		root.AddCommand(&cobra.Command{Use: action + " [PROVIDER]", Short: short, Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 1 {
 				return fault.New(fault.Usage, "provide at most one provider")
+			}
+			if len(args) == 1 && strings.TrimSpace(args[0]) == "" {
+				return fault.New(fault.Usage, "provider must not be blank")
 			}
 			return nil
 		}, RunE: func(cmd *cobra.Command, args []string) error {
@@ -69,25 +110,11 @@ func (a *app) providers() *cobra.Command {
 				}
 				return a.print(jev.Object{"ok": true, "provider": o.Provider, "verified": true})
 			}
-			settings, configErr := client.Configuration(o)
-			status := jev.Object{
-				"provider": o.Provider, "family": provider.FamilyFor(settings.Model), "model": settings.Model,
-				"capabilities": provider.CapabilitiesFor(settings.Model), "store": client.Credentials.Path,
-				"keyEnvironment": provider.KeyEnv, "keyAvailable": false, "keySource": "", "ready": false,
+			connections, err := client.Credentials.Connections()
+			if err != nil {
+				return err
 			}
-			if configErr != nil {
-				status["configurationError"] = configErr.Error()
-			} else {
-				_, source, keyErr := client.Credentials.KeyFor(settings.CredentialTarget())
-				status["endpoint"] = settings.Endpoint
-				status["keySource"] = source
-				status["keyAvailable"] = keyErr == nil
-				status["ready"] = keyErr == nil
-				if keyErr != nil {
-					status["keyError"] = keyErr.Error()
-				}
-			}
-			return a.print(status)
+			return a.print(providerStatus(client, o, connections, true))
 		}})
 	}
 	root.AddCommand(&cobra.Command{Use: "use PROVIDER", Short: "Save the default provider without sending a request", Args: oneArgument("providers use"), RunE: func(_ *cobra.Command, args []string) error {
@@ -131,12 +158,15 @@ func (a *app) providers() *cobra.Command {
 		}
 		if key == "" {
 			var b []byte
-			if f, ok := a.in.(*os.File); ok && term.IsTerminal(int(f.Fd())) && !keyStdin {
+			if f, ok := a.in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 				_, _ = fmt.Fprint(a.diagnostic, "API key: ")
 				b, err = term.ReadPassword(int(f.Fd()))
 				_, _ = fmt.Fprintln(a.diagnostic)
 			} else {
-				b, err = jev.Read(a.in)
+				b, err = a.readFile(cmd.Context(), "-")
+			}
+			if cmd.Context().Err() != nil {
+				return cmd.Context().Err()
 			}
 			if err != nil {
 				return fault.New(fault.Usage, "could not read API key")

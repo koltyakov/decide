@@ -130,6 +130,44 @@ func TestBatchResumeAndOnlyFailed(t *testing.T) {
 	}
 }
 
+func TestOnlyFailedUsesLastResultInHistoryAndOriginalStateOrder(t *testing.T) {
+	_ = testutil.Client(t)
+	recipe := writeRecipe(t, `{"questions":{"a":{"type":"noul"}}}`)
+	history := filepath.Join(t.TempDir(), "history.jsonl")
+	const prior = `{"index":0,"ok":false}
+{"index":1,"ok":false}
+{"index":2,"ok":false}
+{"index":3,"ok":true}
+{"index":4,"ok":false}
+{"index":1,"ok":true}
+{"index":2,"ok":true}
+{"index":3,"ok":false}
+{"index":4,"ok":true,"code":5}
+{"index":3,"ok":false}
+{"index":1,"ok":false}
+`
+	if err := os.WriteFile(history, []byte(prior), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"batch", recipe, "--only-failed", history, "--from-index", "1", "--jobs", "2", "--dry-run"}
+	// The last two failures are 3 then 1. Emit each once in state order.
+	// Index 4 is absent from the input, but its latest result was a valid gate.
+	out, _, err := execute(t, []byte("\"zero\"\n\"one\"\n\"two\"\n\"three\"\n"), args...)
+	got := rows(t, out)
+	if err != nil || len(got) != 2 || got[0].Index != 1 || !got[0].OK || got[1].Index != 3 || !got[1].OK {
+		t.Fatalf("unexpected retry selection: %s %v", out, err)
+	}
+	const resolved = prior + `{"index":1,"ok":true}
+{"index":3,"ok":true}
+`
+	if err := os.WriteFile(history, []byte(resolved), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, _, err = execute(t, nil, args...); err != nil || out != "" {
+		t.Fatalf("resolved failures still selected: %s %v", out, err)
+	}
+}
+
 func TestBatchRecipeErrorsFailBeforeRecords(t *testing.T) {
 	_ = testutil.Client(t)
 	png := base64.StdEncoding.EncodeToString(testutil.PNG(t, 280, 280))

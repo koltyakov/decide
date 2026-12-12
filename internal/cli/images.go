@@ -32,7 +32,7 @@ func (a *app) images(ctx context.Context, values []string, generated bool) ([]je
 	total := 0
 	for _, value := range values {
 		name, path, ok := strings.Cut(value, "=")
-		if !ok || strings.TrimSpace(name) == "" || path == "" {
+		if !ok || strings.TrimSpace(name) == "" || strings.TrimSpace(path) == "" {
 			return nil, nil, fault.New(fault.Usage, "image must use NAME=PATH or NAME=-")
 		}
 		if _, exists := state[name]; exists {

@@ -60,40 +60,19 @@ func TestExecutableCLIAndStdio(t *testing.T) {
 			}
 		})
 		t.Run("interrupt "+tc.args[0]+" with pipe open", func(t *testing.T) {
-			if runtime.GOOS == "windows" {
-				t.Skip("os.Process.Signal does not support Interrupt on Windows")
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, binary, tc.args...)
-			var out, diagnostic bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &out, &diagnostic
-			input := pipeStdin(t, cmd)
-			defer func() { _ = input.Close() }()
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				if cmd.ProcessState == nil {
-					cancel()
-					_ = cmd.Wait()
-				}
-			}()
-			// Writing more than the pipe buffer ensures the child is reading
-			// (and has installed its signal handler) without a startup sleep.
-			if _, err := io.WriteString(input, tc.input+strings.Repeat(" ", 2<<20)); err != nil {
-				t.Fatal(err)
-			}
-			if err := cmd.Process.Signal(os.Interrupt); err != nil {
-				t.Fatal(err)
-			}
-			exit, ok := cmd.Wait().(*exec.ExitError)
-			var failure struct{ Code int }
-			if !ok || exit.ExitCode() != 130 || out.Len() != 0 || json.Unmarshal(diagnostic.Bytes(), &failure) != nil || failure.Code != 130 {
-				t.Fatalf("interrupt: exit=%v stdout bytes=%d stderr=%s", exit, out.Len(), diagnostic.String())
-			}
+			interruptPipe(t, binary, tc.args, tc.input)
 		})
 	}
+	t.Run("interrupt providers connect with pipe open", func(t *testing.T) {
+		client := testutil.Client(t)
+		s := testutil.API(t, func(http.ResponseWriter, *http.Request) {
+			t.Error("interrupted key read reached verification")
+		})
+		interruptPipe(t, binary, []string{"providers", "connect", "custom", "--key-stdin", "--endpoint", s.URL}, "unfinished-dummy-key")
+		if _, err := os.Stat(client.Credentials.Path); !os.IsNotExist(err) {
+			t.Fatal("interrupted key read wrote credentials")
+		}
+	})
 	for _, args := range [][]string{{"noul"}, {"unknown-command"}, {"systemone", "-", "--output", "invalid"}} {
 		cmd := exec.Command(binary, args...)
 		var stdout, stderr bytes.Buffer
@@ -169,6 +148,42 @@ func pipeStdin(t *testing.T, cmd *exec.Cmd) io.WriteCloser {
 		t.Fatal(err)
 	}
 	return input
+}
+
+func interruptPipe(t *testing.T, binary string, args []string, data string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Process.Signal does not support Interrupt on Windows")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	var out, diagnostic bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &diagnostic
+	input := pipeStdin(t, cmd)
+	defer func() { _ = input.Close() }()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
+	// Writing more than the pipe buffer ensures the child is reading
+	// (and has installed its signal handler) without a startup sleep.
+	if _, err := io.WriteString(input, data+strings.Repeat(" ", 2<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	exit, ok := cmd.Wait().(*exec.ExitError)
+	var failure struct{ Code int }
+	if !ok || exit.ExitCode() != 130 || out.Len() != 0 || json.Unmarshal(diagnostic.Bytes(), &failure) != nil || failure.Code != 130 || strings.Contains(diagnostic.String(), data) {
+		t.Fatalf("interrupt: exit=%v stdout bytes=%d stderr=%s", exit, out.Len(), diagnostic.String())
+	}
 }
 
 // interruptBatch checks that SIGINT stops a batch whose stdin stays open

@@ -30,11 +30,17 @@ decide noul --provider official --model jev-preview --instructions 'Urgent?' --s
 
 ## Connection checks and discovery
 
-All providers work through `decide providers connect/use/status/test/disconnect`. `list` and `status` report `family`, model settings, key source, and `capabilities`. `family: clef` is deliberately distinct from `family: jev`. Capabilities describe TypeSafe-style assets and opt-in headers, not unrelated media APIs.
+All providers work through `decide providers connect/use/status/test/disconnect`. `list` and `status` report `family`, model settings, key source, and `capabilities`. `family: clef` is deliberately distinct from `family: jev`. Capabilities describe TypeSafe-style assets and opt-in headers, not unrelated media APIs. Omit the provider on `status`, `test`, or `disconnect` to use the selected provider. A blank provider name is an error.
+
+`list` and `status` check local settings without contacting providers. In `list`, command-line overrides apply to the selected row. Other rows use their own environment, saved settings, and built-in defaults.
+
+- `configured` means the store has connection settings. `keyStored` means it contains a non-empty key for that provider.
+- `keyAvailable` and `ready` mean the configuration resolves and a key is available for the effective endpoint. `keySource` is `store`, `environment`, or an empty string when unavailable.
+- If the saved key belongs to another endpoint, `keyStored` stays true. Without an environment override, `keyAvailable` is false and `keyError` explains the mismatch. With an environment key, `keySource` is `environment` and the saved binding stays intact.
 
 Decide binds a saved key to the exact decision URL it verified, including the path. Catalog requests use the binding for the decision URL from which their route is derived. A different endpoint requires a replacement key via `providers connect PROVIDER --endpoint URL --key-stdin`. An environment key can override a saved key for one-off requests, but `connect` cannot use it to move a saved key to another endpoint. Failed verification keeps the previous binding. `status` omits invalid endpoints and reports `ready: false`.
 
-For older stores, Decide uses the saved endpoint or the provider's fixed default. If neither exists, as with an account-derived Cloudflare URL, reconnect with `--key-stdin`. Changing a Clef model also changes its generated endpoint.
+For older stores, Decide uses the saved endpoint or the provider's fixed default. If neither exists, as with an account-derived Cloudflare URL, reconnect with `--key-stdin`. Changing a Clef model also changes its generated endpoint. When piping a key, close the writer to finish input. Ctrl+C interrupts a pending read before verification or saving.
 
 - Official and DigitalOcean connection checks use an authenticated models GET. This tests catalog access, not inference availability for every model or account tier.
 - Other connection checks send one Noul request with the selected model, which can incur charges. Public catalog access alone does not verify a key.

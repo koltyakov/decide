@@ -69,6 +69,7 @@ func TestCommandsAndPipelineInputs(t *testing.T) {
 	}{
 		{"noul", "literal", "0.8\n", nil, []string{"noul", "--instructions", "Q?", "--state", "literal", "--output", "value"}},
 		{"stdin", "piped", "0.8\n", []byte("piped"), []string{"noul", "--instructions", "Q?", "--output", "value"}},
+		{"explicit stdin", "piped", "0.8\n", []byte("piped"), []string{"noul", "--instructions", "Q?", "--state-file", "-", "--output", "value"}},
 		{"file", "from file", "0.8\n", nil, []string{"noul", "--instructions", "Q?", "--state-file", statePath, "--output", "value"}},
 		{"literal path", "@not-a-file", "0.8\n", nil, []string{"noul", "--instructions", "Q?", "--state", "@not-a-file", "--output", "value"}},
 		{"choice", "literal", "a\n", nil, []string{"choice", "--instructions", "Q?", "--state", "literal", "--criteria", `{"a":"Alpha, with comma","b":"Beta"}`, "--output", "value"}},
@@ -93,6 +94,53 @@ func TestCommandsAndPipelineInputs(t *testing.T) {
 				t.Fatalf("out=%q stderr=%q err=%v", out, diagnostic, err)
 			}
 		})
+	}
+}
+
+func TestBlankFileArgumentsDoNotConsumeStdin(t *testing.T) {
+	_ = testutil.Client(t)
+	recipe := writeRecipe(t, `{"questions":{"a":{"type":"noul"}}}`)
+	for _, blank := range []string{"", " \t "} {
+		for _, args := range [][]string{
+			{"noul", "--instructions", "Q?", "--state-file", blank},
+			{"noul", "--instructions-file", blank, "--state", "fixed"},
+			{"choice", "--criteria-file", blank, "--state", "fixed"},
+			{"systemone", "-", "--state-file", blank},
+			{"batch", recipe, "--states", blank},
+			{"batch", recipe, "--credentials", blank},
+		} {
+			input := strings.NewReader(`{"a":"Alpha"}`)
+			var out, diagnostic bytes.Buffer
+			cmd := New("test", input, &out, &diagnostic)
+			cmd.SetArgs(append(args, "--dry-run"))
+			err := cmd.ExecuteContext(t.Context())
+			if fault.Code(err) != fault.Usage || out.Len() != 0 || input.Len() != int(input.Size()) {
+				t.Errorf("%q: err=%v stdout=%q unread=%d", args, err, out.String(), input.Len())
+			}
+		}
+	}
+}
+
+func TestBlankProjectDoesNotInstallGlobally(t *testing.T) {
+	_ = testutil.Client(t)
+	home := t.TempDir()
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA"} {
+		t.Setenv(name, home)
+	}
+	for _, blank := range []string{"", " \t "} {
+		for _, args := range [][]string{
+			{"install-mcp", "codex", "--project", blank},
+			{"install-skill", "codex", "--project", blank},
+			{"install-skill", "--refresh", "--project", blank},
+		} {
+			out, _, err := execute(t, nil, args...)
+			if fault.Code(err) != fault.Usage || out != "" {
+				t.Errorf("%q: err=%v stdout=%q", args, err, out)
+			}
+		}
+	}
+	if files, err := os.ReadDir(home); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected global writes: %v %v", files, err)
 	}
 }
 

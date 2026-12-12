@@ -16,6 +16,38 @@ import (
 	"github.com/koltyakov/decide/internal/testutil"
 )
 
+func TestBlankProviderCannotUseOrDisconnectDefault(t *testing.T) {
+	client := testutil.Client(t)
+	t.Setenv("DECIDE_API_KEY", "")
+	api := testutil.API(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("blank provider contacted the default endpoint")
+	})
+	if err := client.Credentials.SaveConnection("custom", "saved-key", credentials.Connection{Endpoint: api.URL}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(client.Credentials.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blank := range []string{"", " \t "} {
+		for _, args := range [][]string{
+			{"providers", "status", blank},
+			{"providers", "test", blank},
+			{"providers", "disconnect", blank},
+			{"providers", "disconnect", "--provider", blank},
+			{"--provider", blank, "noul", "--instructions", "Q?", "--state", "text"},
+		} {
+			out, _, err := execute(t, nil, args...)
+			if fault.Code(err) != fault.Usage || out != "" {
+				t.Fatalf("%q: err=%v stdout=%q", args, err, out)
+			}
+		}
+	}
+	if after, err := os.ReadFile(client.Credentials.Path); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("blank provider changed the credential store")
+	}
+}
+
 func TestSavedKeyRequiresExplicitEndpointReplacement(t *testing.T) {
 	client := testutil.Client(t)
 	t.Setenv("DECIDE_API_KEY", "")
@@ -191,22 +223,124 @@ func TestNewProviderConnectionLifecycle(t *testing.T) {
 	}
 }
 
+func TestProviderListAndStatusReportEffectiveKeyAvailability(t *testing.T) {
+	client := testutil.Client(t)
+	api := testutil.API(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("offline credential inspection contacted a provider")
+	})
+	saved, other := api.URL+"/saved/systemone", api.URL+"/other/systemone"
+	if err := client.Credentials.SaveConnection("custom", "stored-dummy-key", credentials.Connection{Endpoint: saved}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Credentials.SaveConnection("official", "", credentials.Connection{Endpoint: other}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, provider, endpoint, flag, envKey string
+		stored                                 bool
+		source, errorField                     string
+	}{
+		{"matching", "custom", "", "", "", true, "store", ""},
+		{"different path", "custom", other, "", "", true, "", "keyError"},
+		{"flag overrides saved", "custom", "", other, "", true, "", "keyError"},
+		{"flag restores match", "custom", other, saved, "", true, "store", ""},
+		{"environment overrides mismatch", "custom", other, "", "env-dummy-key", true, "environment", ""},
+		{"invalid endpoint", "custom", saved + "?token=private-value", "", "env-dummy-key", true, "", "configurationError"},
+		{"configured without key", "official", "", "", "", false, "", "keyError"},
+		{"environment only", "official", "", "", "env-dummy-key", false, "environment", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DECIDE_ENDPOINT", tc.endpoint)
+			provider, _ := jev.Lookup(tc.provider)
+			t.Setenv(provider.KeyEnv, tc.envKey)
+			for _, action := range []string{"list", "status"} {
+				args := []string{"providers", action, "--provider", tc.provider}
+				if tc.flag != "" {
+					args = append(args, "--endpoint", tc.flag)
+				}
+				out, diagnostic, err := execute(t, nil, args...)
+				if err != nil || diagnostic != "" || strings.Contains(out, "dummy-key") || strings.Contains(out, "private-value") {
+					t.Fatalf("%s failed or disclosed private data: %v", action, err)
+				}
+				var row jev.Object
+				if action == "list" {
+					row = providerRows(t, out)[tc.provider]
+					if row["selected"] != true || row["endpoint"] != nil || row["store"] != nil {
+						t.Fatalf("unexpected list row: %v", row)
+					}
+				} else if err := json.Unmarshal([]byte(out), &row); err != nil {
+					t.Fatal(err)
+				}
+				available := tc.source != ""
+				if row["configured"] != true || row["keyStored"] != tc.stored || row["keySource"] != tc.source ||
+					row["keyAvailable"] != available || row["ready"] != available || (tc.errorField != "" && row[tc.errorField] == nil) {
+					t.Fatalf("%s: unexpected key status: %v", action, row)
+				}
+			}
+		})
+	}
+}
+
+func TestProviderListResolvesUnselectedProvidersIndependently(t *testing.T) {
+	client := testutil.Client(t)
+	t.Setenv("DECIDE_API_KEY", "")
+	t.Setenv("CLOUDFLARE_API_TOKEN", "")
+	t.Setenv("CLOUDFLARE_ACCOUNT_ID", strings.Repeat("a", 32))
+	const saved = "https://example.org/saved/systemone"
+	if err := client.Credentials.SaveConnection("custom", "dummy-key", credentials.Connection{Endpoint: saved}); err != nil {
+		t.Fatal(err)
+	}
+	clef, err := client.Configuration(jev.Options{Provider: "clef", Model: "clef-omni"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Credentials.SaveVerified(clef.CredentialTarget(), "dummy-key", credentials.Connection{Model: clef.Model}); err != nil {
+		t.Fatal(err)
+	}
+	list := func() map[string]jev.Object {
+		t.Helper()
+		out, _, err := execute(t, nil, "providers", "list", "--provider", "official", "--endpoint", "https://example.org/override/systemone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return providerRows(t, out)
+	}
+	got := list()
+	if got["custom"]["keyAvailable"] != true || got["clef"]["keyAvailable"] != true {
+		t.Fatal("selected endpoint changed unrelated provider bindings")
+	}
+	t.Setenv("DECIDE_ENDPOINT", "https://example.org/new/systemone")
+	t.Setenv("CLOUDFLARE_ACCOUNT_ID", strings.Repeat("b", 32))
+	got = list()
+	for _, name := range []string{"custom", "clef"} {
+		if got[name]["keyStored"] != true || got[name]["keyAvailable"] != false || got[name]["keySource"] != "" {
+			t.Fatalf("%s: ignored endpoint change: %v", name, got[name])
+		}
+	}
+}
+
+func providerRows(t *testing.T, out string) map[string]jev.Object {
+	t.Helper()
+	var listing struct {
+		Providers []jev.Object `json:"providers"`
+	}
+	if err := json.Unmarshal([]byte(out), &listing); err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]jev.Object{}
+	for _, row := range listing.Providers {
+		rows[row["provider"].(string)] = row
+	}
+	return rows
+}
+
 func TestProviderListDistinguishesJevAndClef(t *testing.T) {
 	_ = testutil.Client(t)
 	out, _, err := execute(t, nil, "providers", "list")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var listing struct {
-		Providers []jev.Object `json:"providers"`
-	}
-	if err = json.Unmarshal([]byte(out), &listing); err != nil {
-		t.Fatal(err)
-	}
-	seen := map[string]jev.Object{}
-	for _, row := range listing.Providers {
-		seen[row["provider"].(string)] = row
-	}
+	seen := providerRows(t, out)
 	if len(seen) != len(jev.Providers()) || seen["cloudflare"]["family"] != "jev" || seen["cloudflare"]["defaultModel"] != "typesafe/jev" || seen["clef"]["family"] != "clef" {
 		t.Fatal(out)
 	}

@@ -19,6 +19,8 @@ type Connection struct {
 type Connections struct {
 	Default   string                `json:"defaultProvider,omitempty"`
 	Providers map[string]Connection `json:"connections"`
+	// Presence is independent of saved settings and endpoint eligibility.
+	StoredKeys map[string]bool `json:"-"`
 }
 
 func connections(root map[string]json.RawMessage) (Connections, error) {
@@ -37,11 +39,19 @@ func connections(root map[string]json.RawMessage) (Connections, error) {
 }
 
 func (s Store) Connections() (Connections, error) {
-	root, _, err := s.load()
+	root, keys, err := s.load()
 	if err != nil {
 		return Connections{}, err
 	}
-	return connections(root)
+	c, err := connections(root)
+	if err != nil {
+		return Connections{}, err
+	}
+	c.StoredKeys = make(map[string]bool, len(keys))
+	for name, key := range keys {
+		c.StoredKeys[name] = strings.TrimSpace(key) != ""
+	}
+	return c, nil
 }
 
 // SaveConnection stores a fixed override or a provider's implicit default.

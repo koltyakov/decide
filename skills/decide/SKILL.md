@@ -145,7 +145,7 @@ Use `decide batch triage.json --states states.jsonl --jobs 4` to reuse questions
 {"subject":"Outage","message":"All checkout requests fail."}
 ```
 
-Results preserve input order as compact JSONL with zero-based `index`, `ok`, and `response` or `error`/`code`. Concurrency defaults to one and is bounded to 1..16. Resume with `--from-index N`, or rerun only failed records with `--only-failed previous.jsonl`; indices stay the same. Independent records continue after a record error; nothing is retried. A rejected gate still has `ok: true` and `code: 5`.
+Results preserve input order as compact JSONL with zero-based `index`, `ok`, and `response` or `error`/`code`. Concurrency defaults to one and is bounded to 1..16. Resume with `--from-index N`, or rerun only failed records with `--only-failed previous.jsonl`. When combining runs, put the oldest first. The last result for each index determines whether to rerun it. A rejected gate has `ok: true` and `code: 5`, so it clears any earlier failure. Indices stay the same and retries are never automatic.
 
 Batch supports `--dry-run` and inline recipe assets, not local attachment flags or file paths embedded in rows. It exits 6 if any records failed, otherwise 5 if any gates rejected, otherwise 0. It does not support `--pretty` or value/raw output.
 

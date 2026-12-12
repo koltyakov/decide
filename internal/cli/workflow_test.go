@@ -243,9 +243,22 @@ func (r *signaledReader) Read(b []byte) (int, error) {
 	return r.ReadCloser.Read(b)
 }
 
-func TestBatchCancellationUnblocksInput(t *testing.T) {
+func TestCancellationUnblocksInput(t *testing.T) {
 	_ = testutil.Client(t)
 	recipe := writeRecipe(t, `{"questions":{"a":{"type":"noul"}}}`)
+	api := testutil.API(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("cancelled input reached the provider")
+	})
+	for _, args := range [][]string{
+		{"batch", recipe, "--dry-run"},
+		{"providers", "connect", "custom", "--key-stdin", "--endpoint", api.URL},
+	} {
+		t.Run(args[0], func(t *testing.T) { checkCancelledInput(t, args) })
+	}
+}
+
+func checkCancelledInput(t *testing.T, args []string) {
+	t.Helper()
 	reader, writer := io.Pipe()
 	defer func() { _ = writer.Close() }()
 	started := make(chan struct{})
@@ -253,22 +266,22 @@ func TestBatchCancellationUnblocksInput(t *testing.T) {
 	defer cancel()
 	var out bytes.Buffer
 	cmd := New("test", &signaledReader{ReadCloser: reader, started: started}, &out, &out)
-	cmd.SetArgs([]string{"batch", recipe, "--dry-run"})
+	cmd.SetArgs(args)
 	done := make(chan error, 1)
 	go func() { done <- cmd.ExecuteContext(ctx) }()
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
-		t.Fatal("batch did not start reading")
+		t.Fatal("command did not start reading")
 	}
 	cancel()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("cancellation was lost")
+		if !errors.Is(err, context.Canceled) || out.Len() != 0 {
+			t.Fatalf("unexpected cancellation: err=%v output=%q", err, out.String())
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("batch left input read blocked after cancellation")
+		t.Fatal("command left input read blocked after cancellation")
 	}
 }
 

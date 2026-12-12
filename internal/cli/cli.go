@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/koltyakov/decide/internal/agent"
@@ -38,6 +39,13 @@ func New(version string, in io.Reader, out, diagnostic io.Writer) *cobra.Command
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			if a.timeout <= 0 {
 				return fault.New(fault.Usage, "timeout must be positive")
+			}
+			// An empty shell expansion must not select a default provider,
+			// credential store, input stream, or global install location.
+			for _, name := range []string{"provider", "credentials", "project", "state-file", "instructions-file", "criteria-file", "states", "only-failed"} {
+				if flag := cmd.Flags().Lookup(name); flag != nil && flag.Changed && strings.TrimSpace(flag.Value.String()) == "" {
+					return fault.New(fault.Usage, "--"+name+" must not be blank")
+				}
 			}
 			if cmd.Flags().Changed("endpoint") && a.options.Endpoint == "" {
 				return fault.New(fault.Usage, "--endpoint requires a URL")

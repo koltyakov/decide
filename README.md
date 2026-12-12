@@ -33,7 +33,7 @@ powershell.exe -NoProfile -c "irm https://raw.githubusercontent.com/koltyakov/de
 
 Installers require published [GitHub releases](https://github.com/koltyakov/decide/releases) and verify SHA-256 checksums. Unix installs to `~/.local/bin`; add it to `PATH` if needed. On Windows, open a new terminal to reload PATH. Set `DECIDE_VERSION` to pin a release or `DECIDE_INSTALL_DIR` to choose a directory.
 
-Or install with Go 1.27.3 or newer:
+Or install with Go 1.27.5 or newer:
 
 ```sh
 go install github.com/koltyakov/decide/cmd/decide@latest
@@ -74,7 +74,7 @@ decide capabilities
 
 Decide defaults to TypeSafe's `jev-latest`. Run `decide providers list` to see other providers. To choose a model when connecting, pass `--model MODEL_ID`. The [provider guide](docs/providers.md) lists model IDs, credentials, and which models support images and Box.
 
-Use `decide providers use PROVIDER` to change the saved default. `status` and `capabilities` inspect local configuration, not live availability. Official connection checks use model discovery; some other providers require a small billable decision.
+Use `decide providers use PROVIDER` to change the saved default. `providers list` and `providers status` distinguish a key in the store (`keyStored`) from one available for the effective endpoint (`keyAvailable`). These checks are offline. Official connection tests use model discovery; some other providers require a small billable decision.
 
 ## Install MCP and skills
 
@@ -110,7 +110,7 @@ decide score --instructions 'How severe is this incident?' \
   --criteria '["No service impact","Partial outage","Full outage"]'
 ```
 
-`--state` is literal text. Use `--state-file PATH` for a file, `--state-file -` for stdin, and `--state-format json` for structured state. Instructions and criteria also have explicit file flags. Strings such as `@path` never trigger file reads.
+`--state` is literal text. Use `--state-file PATH` for a file, `--state-file -` for stdin, and `--state-format json` for structured state. Instructions and criteria also have explicit file flags. Strings such as `@path` never trigger file reads. Omit a provider, file, or project argument to use its default where supported. An explicitly empty or whitespace-only argument is a usage error.
 
 Output is native JSON on stdout; JSON errors go to stderr. Add `--pretty` for readability or `--output value` to extract one answer. Noul returns a probability, not a boolean; Score is zero-based and may be fractional. See the [CLI skill](skills/decide/SKILL.md) for image inputs and more examples.
 
@@ -132,7 +132,7 @@ Batch validates the recipe once, reuses it for each JSONL state, preserves input
 
 ## Build and test
 
-Requires Go 1.27.3 or newer. No CGO dependency.
+Requires Go 1.27.5 or newer. No CGO dependency.
 
 ```sh
 make build
