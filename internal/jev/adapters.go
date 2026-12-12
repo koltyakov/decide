@@ -73,7 +73,7 @@ func validateImages(o Options, capabilities Capabilities, hasImages, hasBox bool
 
 // providerRequest translates a shallow payload copy. Nested values are shared
 // with the recipe, so translations copy what they change.
-func providerRequest(payload Object, o Options, formats map[string]string) (Object, http.Header, error) {
+func providerRequest(payload Object, o Options, matcher *referenceMatcher) (Object, http.Header, error) {
 	headers := http.Header{}
 	// TypeSafe requires the images opt-in for assets and for Box questions.
 	if (o.Provider == "official" || o.Provider == "custom") && (payload["assets"] != nil || hasBox(payload)) {
@@ -85,7 +85,7 @@ func providerRequest(payload Object, o Options, formats map[string]string) (Obje
 	switch o.Provider {
 	case "openrouter":
 		var err error
-		if payload, err = openRouterAssets(payload, formats); err != nil {
+		if payload, err = openRouterAssets(payload, matcher); err != nil {
 			return nil, nil, err
 		}
 	case "cloudflare":

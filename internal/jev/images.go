@@ -98,10 +98,17 @@ func checkImage(b []byte, rules imageRules) (imageInfo, error) {
 	return info, nil
 }
 
-// bindAssets validates inline assets, binds explicit file attachments, and
-// returns each reference's detected format. Every image is decoded exactly once.
+func imageFormat(format string) string {
+	if format == "jpg" {
+		return "jpeg"
+	}
+	return format
+}
+
+// bindAssets validates and normalizes the owned assets and attachments, and
+// returns their references. Every image is decoded exactly once.
 // It never interprets asset strings as filesystem paths.
-func bindAssets(request Object, attachments []Attachment, rules imageRules) (map[string]string, error) {
+func bindAssets(request Object, attachments []Attachment, rules imageRules) (map[string]bool, error) {
 	assets, ok := request["assets"].(map[string]any)
 	if _, exists := request["assets"]; exists && (!ok || len(assets) == 0) {
 		return nil, fault.New(fault.Usage, "assets must be a non-empty object")
@@ -112,7 +119,7 @@ func bindAssets(request Object, attachments []Attachment, rules imageRules) (map
 	if assets == nil {
 		assets = map[string]any{}
 	}
-	formats := map[string]string{}
+	refs := map[string]bool{}
 	parts := map[string]bool{}
 	for i, attachment := range attachments {
 		if _, exists := assets[attachment.Reference]; exists {
@@ -123,7 +130,11 @@ func bindAssets(request Object, attachments []Attachment, rules imageRules) (map
 		if err != nil {
 			return nil, err
 		}
-		formats[attachment.Reference] = info.format
+		if attachment.Format != "" && imageFormat(attachment.Format) != info.format {
+			return nil, fault.New(fault.Usage, "attachment format does not match its image bytes")
+		}
+		attachments[i].Format = info.format
+		refs[attachment.Reference] = true
 		if rules.inline {
 			assets[attachment.Reference] = Object{"type": "image", "format": info.format, "data_base64": base64.StdEncoding.EncodeToString(attachment.Data)}
 		} else {
@@ -150,12 +161,13 @@ func bindAssets(request Object, attachments []Attachment, rules imageRules) (map
 			delete(parts, name)
 			continue
 		}
-		if _, done := formats[ref]; done {
+		if refs[ref] {
 			continue // Built above from an attachment that was already decoded.
 		}
 		format, _ := asset["format"].(string)
+		format = imageFormat(format)
 		encoded, ok := asset["data_base64"].(string)
-		if !ok || (format != "png" && format != "jpeg" && format != "jpg") || strings.ContainsAny(encoded, "\r\n\t ") || len(encoded) > base64.StdEncoding.EncodedLen(MaxImageBytes) {
+		if !ok || (format != "png" && format != "jpeg") || strings.ContainsAny(encoded, "\r\n\t ") || len(encoded) > base64.StdEncoding.EncodedLen(MaxImageBytes) {
 			return nil, fault.New(fault.Usage, "inline image requires png/jpg/jpeg format and standard padded data_base64")
 		}
 		data, err := base64.StdEncoding.Strict().DecodeString(encoded)
@@ -166,12 +178,16 @@ func bindAssets(request Object, attachments []Attachment, rules imageRules) (map
 		if err != nil {
 			return nil, err
 		}
-		formats[ref] = info.format
+		if format != info.format {
+			return nil, fault.New(fault.Usage, "inline image format does not match its bytes")
+		}
+		asset["format"] = info.format
+		refs[ref] = true
 	}
 	if len(assets) > 0 {
 		request["assets"] = assets
 	}
-	return formats, nil
+	return refs, nil
 }
 
 // multipartBody writes bounded uploads without an unowned pipe goroutine.

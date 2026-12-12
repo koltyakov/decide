@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/koltyakov/decide/internal/decision"
@@ -52,13 +53,13 @@ func (a *app) batch() *cobra.Command {
 		if fromIndex < 0 {
 			return fault.New(fault.Usage, "--from-index must not be negative")
 		}
-		if onlyFailed == "-" {
+		if cmd.Flags().Changed("only-failed") && (strings.TrimSpace(onlyFailed) == "" || onlyFailed == "-") {
 			return fault.New(fault.Usage, "--only-failed requires a file; stdin is reserved for JSONL states")
 		}
 		if flags.output != "json" || a.pretty {
 			return fault.New(fault.Usage, "batch writes compact JSONL; --output must be json and --pretty is unsupported")
 		}
-		request, err := a.recipe(args[0])
+		request, err := a.recipe(cmd.Context(), args[0])
 		if err != nil {
 			return err
 		}
@@ -93,14 +94,12 @@ func (a *app) batch() *cobra.Command {
 		if mode == decision.Execute {
 			client = client.Preload(recipe)
 		}
-		reader, err := a.open(states)
+		ctx, cancel := context.WithCancel(cmd.Context())
+		reader, closeReader, err := a.openInput(ctx, states)
 		if err != nil {
+			cancel()
 			return err
 		}
-		ctx, cancel := context.WithCancel(cmd.Context())
-		closeReader := sync.OnceFunc(func() { _ = reader.Close() })
-		stopClose := context.AfterFunc(ctx, closeReader)
-		defer stopClose()
 		var wg sync.WaitGroup
 		defer func() {
 			cancel()
@@ -165,10 +164,6 @@ func (a *app) batch() *cobra.Command {
 }
 
 func queueBatch(ctx context.Context, reader io.Reader, fromIndex int, selected map[int]bool, work chan<- batchJob, ordered chan<- chan batchResult) error {
-	reader, err := batchStateReader(ctx, reader)
-	if err != nil {
-		return err
-	}
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64<<10), jev.MaxBytes+1)
 	index := 0

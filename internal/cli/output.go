@@ -28,7 +28,7 @@ func (f *executionFlags) bind(cmd *cobra.Command) {
 	cmd.Flags().Float64Var(&f.atMost, "at-most", 0, "accept only when the probability or score does not exceed this threshold")
 	cmd.Flags().StringArrayVar(&f.is, "is", nil, "accept only this declared classification key; repeat to accept any of several")
 	cmd.Flags().Float64Var(&f.confidence, "min-confidence", 0, "require this confidence; missing confidence fails the gate")
-	cmd.Flags().StringVar(&f.policy, "policy", "", "literal JSON policy object or array of policies, all of which must pass; replaces the rule flags")
+	cmd.Flags().StringVar(&f.policy, "policy", "", "literal JSON policy or non-empty array; each policy needs a rule and all must pass; replaces the rule flags")
 }
 
 func (f executionFlags) policies(cmd *cobra.Command) (decision.Policies, error) {

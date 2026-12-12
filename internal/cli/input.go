@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/koltyakov/decide/internal/fault"
 	"github.com/koltyakov/decide/internal/jev"
@@ -39,13 +41,37 @@ func (a *app) open(path string) (io.ReadCloser, error) {
 	return f, nil
 }
 
-func (a *app) readFile(path string) ([]byte, error) {
+// openInput interrupts blocked reads on cancellation. Unix pipes and sockets
+// also need inputReader's readiness check before entering a blocking read.
+func (a *app) openInput(ctx context.Context, path string) (io.Reader, func(), error) {
 	r, err := a.open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	reader, err := inputReader(ctx, r)
+	if err != nil {
+		_ = r.Close()
+		return nil, nil, err
+	}
+	closeReader := sync.OnceFunc(func() { _ = r.Close() })
+	stop := context.AfterFunc(ctx, closeReader)
+	return reader, func() {
+		stop()
+		closeReader()
+	}, nil
+}
+
+func (a *app) readFile(ctx context.Context, path string) ([]byte, error) {
+	r, closeReader, err := a.openInput(ctx, path)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = r.Close() }()
-	return jev.Read(r)
+	defer closeReader()
+	data, err := jev.Read(r)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return data, err
 }
 
 func (i inputFlags) validate(cmd *cobra.Command) error {
@@ -67,7 +93,7 @@ func (i inputFlags) read(a *app, cmd *cobra.Command) (any, error) {
 	if cmd.Flags().Changed("state") {
 		b = []byte(i.state)
 	} else {
-		b, err = a.readFile(i.path)
+		b, err = a.readFile(cmd.Context(), i.path)
 	}
 	if err != nil {
 		return nil, err

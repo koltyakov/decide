@@ -62,7 +62,7 @@ func (a *app) decision(kind string) *cobra.Command {
 		b := []byte(instructions)
 		var err error
 		if cmd.Flags().Changed("instructions-file") {
-			b, err = a.readFile(instructionsFile)
+			b, err = a.readFile(cmd.Context(), instructionsFile)
 			if err != nil {
 				return err
 			}
@@ -77,7 +77,7 @@ func (a *app) decision(kind string) *cobra.Command {
 		if cmd.Flags().Changed("criteria") || cmd.Flags().Changed("criteria-file") {
 			b = []byte(criteria)
 			if cmd.Flags().Changed("criteria-file") {
-				b, err = a.readFile(criteriaFile)
+				b, err = a.readFile(cmd.Context(), criteriaFile)
 				if err != nil {
 					return err
 				}
@@ -98,7 +98,7 @@ func (a *app) decision(kind string) *cobra.Command {
 		if err = execution.validate(cmd, policies, request["questions"].(map[string]any)); err != nil {
 			return err
 		}
-		attachments, imageState, err := a.images(images, true)
+		attachments, imageState, err := a.images(cmd.Context(), images, true)
 		if err != nil {
 			return err
 		}

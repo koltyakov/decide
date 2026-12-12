@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"os"
@@ -21,7 +22,7 @@ func imageUsesStdin(images []string) bool {
 	return false
 }
 
-func (a *app) images(values []string, generated bool) ([]jev.Attachment, jev.Object, error) {
+func (a *app) images(ctx context.Context, values []string, generated bool) ([]jev.Attachment, jev.Object, error) {
 	if len(values) > 0 && !a.options.Images {
 		return nil, nil, fault.New(fault.Usage, "images are experimental; pass --experimental-images to opt in")
 	}
@@ -45,8 +46,6 @@ func (a *app) images(values []string, generated bool) ([]jev.Attachment, jev.Obj
 			}
 			ref = "decide-image-" + hex.EncodeToString(id[:])
 		}
-		r := a.in
-		var f *os.File
 		if path == "-" {
 			if f, ok := a.in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 				return nil, nil, fault.New(fault.Usage, "image stdin must be piped PNG/JPEG bytes")
@@ -55,17 +54,15 @@ func (a *app) images(values []string, generated bool) ([]jev.Attachment, jev.Obj
 				return nil, nil, fault.New(fault.Usage, "only one image can read stdin")
 			}
 			usedStdin = true
-		} else {
-			var err error
-			f, err = os.Open(path)
-			if err != nil {
-				return nil, nil, fault.New(fault.Usage, "cannot open image file")
-			}
-			r = f
+		}
+		r, closeReader, err := a.openInput(ctx, path)
+		if err != nil {
+			return nil, nil, fault.New(fault.Usage, "cannot open image file")
 		}
 		attachment, err := jev.LoadImage(ref, r)
-		if f != nil {
-			_ = f.Close()
+		closeReader()
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
 		}
 		if err != nil {
 			return nil, nil, err

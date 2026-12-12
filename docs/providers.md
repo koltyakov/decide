@@ -32,6 +32,10 @@ decide noul --provider official --model jev-preview --instructions 'Urgent?' --s
 
 All providers work through `decide providers connect/use/status/test/disconnect`. `list` and `status` report `family`, model settings, key source, and `capabilities`. `family: clef` is deliberately distinct from `family: jev`. Capabilities describe TypeSafe-style assets and opt-in headers, not unrelated media APIs.
 
+Decide binds a saved key to the exact decision URL it verified, including the path. Catalog requests use the binding for the decision URL from which their route is derived. A different endpoint requires a replacement key via `providers connect PROVIDER --endpoint URL --key-stdin`. An environment key can override a saved key for one-off requests, but `connect` cannot use it to move a saved key to another endpoint. Failed verification keeps the previous binding. `status` omits invalid endpoints and reports `ready: false`.
+
+For older stores, Decide uses the saved endpoint or the provider's fixed default. If neither exists, as with an account-derived Cloudflare URL, reconnect with `--key-stdin`. Changing a Clef model also changes its generated endpoint.
+
 - Official and DigitalOcean connection checks use an authenticated models GET. This tests catalog access, not inference availability for every model or account tier.
 - Other connection checks send one Noul request with the selected model, which can incur charges. Public catalog access alone does not verify a key.
 - `decide models` supports official/custom catalogs with `models[].name` and DigitalOcean, OpenCode Go/Console, LLM Gateway, and OpenRouter catalogs with `data[].id`. Responses retain provider metadata. OpenCode and LLM Gateway also list models for endpoints other than decisions.
@@ -123,6 +127,8 @@ Sources: [Jev 1.14 API](https://docs.aimlapi.com/api-references/decision-models/
 Provider: `openrouter`. Endpoint: `https://openrouter.ai/api/alpha/decisions`. Default: `~typesafe/jev-latest`; stable pin: `typesafe/jev-1.14`. Key: `OPENROUTER_API_KEY`.
 
 TypeSafe-style `assets` are currently ignored by the Decisions API. The CLI therefore replaces each referenced image with OpenRouter's native `image_url` part and removes the asset map. Replacement works in state, structured instructions, and criterion values. A reference embedded in a string becomes an array of text/image parts in reading order. References match only as whole tokens: a reference whose edge is a letter, digit, `_`, or `-` doesn't match next to another such character, so `photo` is not replaced inside `photography`. At one position the longest reference wins. Whole-string references take precedence; object keys are never replaced. Each asset is validated and decoded once during preparation, including the 78,400-pixel minimum.
+
+Validation and replacement use the same non-overlapping matches. If the assets are `photo` and `photo.jpg`, the text `photo.jpg` references only the latter. Include a separate `photo` occurrence or remove the unused asset. Each inline asset's declared format must match its bytes. Decide normalizes `jpg` to `jpeg` without re-encoding the image.
 
 Direct native parts in state/instructions/criteria are supported too. They must contain inline PNG/JPEG data URLs; remote URLs are rejected and never fetched. Native parts cannot bypass opt-in, image validation, dimensions, or byte limits. Each occurrence counts toward a bounded image-reference expansion budget before encoding, so a repeated large image cannot create unbounded output.
 

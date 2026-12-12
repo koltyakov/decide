@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func batchStateReader(ctx context.Context, input io.Reader) (io.Reader, error) {
+func inputReader(ctx context.Context, input io.Reader) (io.Reader, error) {
 	file, ok := input.(*os.File)
 	if !ok {
 		return input, nil
@@ -29,10 +29,10 @@ func batchStateReader(ctx context.Context, input io.Reader) (io.Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &batchPipeReader{ctx: ctx, file: file, conn: conn}, nil
+	return &pipeReader{ctx: ctx, file: file, conn: conn}, nil
 }
 
-type batchPipeReader struct {
+type pipeReader struct {
 	ctx  context.Context
 	file *os.File
 	conn syscall.RawConn
@@ -40,7 +40,7 @@ type batchPipeReader struct {
 
 // Closing an inherited blocking pipe or socket does not interrupt a Unix read. Wait
 // for data or EOF before reading, without changing the pipe's blocking mode.
-func (r *batchPipeReader) Read(b []byte) (int, error) {
+func (r *pipeReader) Read(b []byte) (int, error) {
 	var pollErr error
 	err := r.conn.Control(func(fd uintptr) {
 		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}

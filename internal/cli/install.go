@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/koltyakov/decide/internal/credentials"
 	"github.com/koltyakov/decide/internal/fault"
 	"github.com/koltyakov/decide/internal/installation"
 	"github.com/spf13/cobra"
@@ -66,6 +67,11 @@ func (a *app) install(command string) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if command == "install-mcp" && cmd.Flags().Changed("endpoint") {
+				if err := credentials.ValidateEndpoint(a.options.Endpoint); err != nil {
+					return err
+				}
+			}
 			home, err := os.UserHomeDir()
 			if err != nil {
 				return err

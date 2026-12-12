@@ -179,6 +179,25 @@ func validateOutput(t *testing.T, tool *mcp.Tool, result *mcp.CallToolResult) {
 	}
 }
 
+func TestEmptyPoliciesFailBeforeProviderCall(t *testing.T) {
+	client := testutil.Client(t)
+	var calls atomic.Int32
+	api := testutil.API(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		testutil.Reply(t, w, jev.Object{"answers": jev.Object{"answer": jev.Object{"noul": 0.1}}})
+	})
+	ctx, cs := protocolSession(t, client, jev.Options{Endpoint: api.URL})
+	for _, policy := range []any{
+		jev.Object{}, jev.Object{"answer": "answer"}, []any{}, []any{jev.Object{}},
+		[]any{jev.Object{"answer": "answer"}}, []any{jev.Object{"atLeast": 0.1}, jev.Object{}},
+	} {
+		result, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "noul", Arguments: jev.Object{"state": "x", "policy": policy}})
+		if err != nil || !result.IsError || calls.Load() != 0 {
+			t.Fatalf("policy %v: result=%v err=%v calls=%d", policy, result, err, calls.Load())
+		}
+	}
+}
+
 func TestDiscoveryIsOfflineWithoutCredentials(t *testing.T) {
 	client := testutil.Client(t)
 	for _, provider := range jev.Providers() {

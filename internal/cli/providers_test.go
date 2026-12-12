@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,106 @@ import (
 	"github.com/koltyakov/decide/internal/jev"
 	"github.com/koltyakov/decide/internal/testutil"
 )
+
+func TestSavedKeyRequiresExplicitEndpointReplacement(t *testing.T) {
+	client := testutil.Client(t)
+	t.Setenv("DECIDE_API_KEY", "")
+	var calls atomic.Int32
+	api := testutil.API(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		want := "Bearer first-key"
+		if r.URL.Path == "/new/systemone" {
+			want = "Bearer replacement-key"
+		}
+		if r.Header.Get("Authorization") != want {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		testutil.Reply(t, w, jev.Object{"answers": jev.Object{"answer": jev.Object{"noul": 0.8}}})
+	})
+	first, second := api.URL+"/old/systemone", api.URL+"/new/systemone"
+	connect := []string{"providers", "connect", "custom"}
+	if _, _, err := execute(t, []byte("first-key"), append(connect, "--key-stdin", "--endpoint", first)...); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := execute(t, nil, connect...); err != nil {
+		t.Fatal("same endpoint reconnect failed", err)
+	}
+	before, err := os.ReadFile(client.Credentials.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range []string{"", "replacement-key"} {
+		t.Setenv("DECIDE_API_KEY", env)
+		out, _, err := execute(t, []byte("implicit-input"), append(connect, "--endpoint", second)...)
+		if fault.Code(err) != fault.Auth || !strings.Contains(err.Error(), "--key-stdin") || out != "" {
+			t.Fatalf("endpoint changed without explicit replacement: %s %v", out, err)
+		}
+	}
+	t.Setenv("DECIDE_API_KEY", "")
+	t.Setenv("DECIDE_ENDPOINT", second)
+	for _, args := range [][]string{
+		{"providers", "test", "custom"}, {"models"}, {"noul", "--instructions", "Q?", "--state", "text"},
+	} {
+		if _, _, err := execute(t, nil, args...); fault.Code(err) != fault.Auth {
+			t.Fatalf("override reused stored key: %v %v", args, err)
+		}
+	}
+	out, _, err := execute(t, nil, "providers", "status")
+	if err != nil || !strings.Contains(out, `"ready":false`) || strings.Contains(out, "first-key") {
+		t.Fatalf("incorrect status: %s %v", out, err)
+	}
+	recipe := writeRecipe(t, `{"questions":{"answer":{"type":"noul"}}}`)
+	out, _, err = execute(t, []byte("\"one\"\n"), "batch", recipe)
+	if fault.Code(err) != fault.Batch || !strings.Contains(out, `"code":3`) || calls.Load() != 2 {
+		t.Fatalf("unexpected calls after mismatch: %d %s %v", calls.Load(), out, err)
+	}
+	if _, _, err = execute(t, []byte("invalid-key"), append(connect, "--key-stdin")...); fault.Code(err) != fault.Auth {
+		t.Fatal("invalid replacement succeeded", err)
+	}
+	if after, err := os.ReadFile(client.Credentials.Path); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("failed or implicit replacement changed the store")
+	}
+	if _, _, err = execute(t, []byte("replacement-key"), append(connect, "--key-stdin")...); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DECIDE_ENDPOINT", "")
+	if _, _, err = execute(t, nil, "providers", "test"); err != nil || calls.Load() != 5 {
+		t.Fatalf("new saved route failed: calls=%d err=%v", calls.Load(), err)
+	}
+	if _, _, err = execute(t, nil, "providers", "test", "--endpoint", first); fault.Code(err) != fault.Auth || calls.Load() != 5 {
+		t.Fatal("replacement key sent to previous route", err)
+	}
+}
+
+func TestInvalidEndpointsAreNotPrintedOrInstalled(t *testing.T) {
+	client := testutil.Client(t)
+	project := t.TempDir()
+	for _, endpoint := range []string{
+		"https://private-value:pass@example.org/systemone", "https://example.org/systemone?key=private-value",
+		"https://example.org/systemone#private-value", "http://private-value.example.org/systemone",
+	} {
+		t.Setenv("DECIDE_ENDPOINT", endpoint)
+		out, diagnostic, err := execute(t, nil, "providers", "status", "custom")
+		if err != nil || !strings.Contains(out, `"ready":false`) || !strings.Contains(out, `"configurationError"`) || strings.Contains(out+diagnostic, "private-value") {
+			t.Fatalf("invalid status: %s %s %v", out, diagnostic, err)
+		}
+		for _, args := range [][]string{
+			{"providers", "connect", "custom", "--key-stdin"},
+			{"install-mcp", "codex", "--project", project, "--endpoint", endpoint},
+		} {
+			out, diagnostic, err := execute(t, []byte("dummy-key"), args...)
+			if fault.Code(err) != fault.Usage || out != "" || strings.Contains(diagnostic+err.Error(), "private-value") {
+				t.Fatalf("invalid endpoint accepted or printed: %s %s %v", out, diagnostic, err)
+			}
+		}
+	}
+	for _, path := range []string{client.Credentials.Path, filepath.Join(project, ".codex")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("invalid endpoint caused a write at %s", path)
+		}
+	}
+}
 
 func TestNewProviderConnectionLifecycle(t *testing.T) {
 	for _, name := range []string{"digitalocean", "cloudflare", "aimlapi", "clef", "openrouter", "opencode", "opencode-go", "llmgateway", "ngrok"} {

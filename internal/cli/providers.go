@@ -69,11 +69,23 @@ func (a *app) providers() *cobra.Command {
 				}
 				return a.print(jev.Object{"ok": true, "provider": o.Provider, "verified": true})
 			}
-			_, source, keyErr := client.Credentials.Get(o.Provider, provider.KeyEnv)
 			settings, configErr := client.Configuration(o)
-			status := jev.Object{"provider": o.Provider, "family": provider.FamilyFor(settings.Model), "capabilities": provider.CapabilitiesFor(settings.Model), "endpoint": settings.Endpoint, "model": settings.Model, "keyAvailable": keyErr == nil, "keySource": source, "keyEnvironment": provider.KeyEnv, "store": client.Credentials.Path, "ready": configErr == nil && keyErr == nil}
+			status := jev.Object{
+				"provider": o.Provider, "family": provider.FamilyFor(settings.Model), "model": settings.Model,
+				"capabilities": provider.CapabilitiesFor(settings.Model), "store": client.Credentials.Path,
+				"keyEnvironment": provider.KeyEnv, "keyAvailable": false, "keySource": "", "ready": false,
+			}
 			if configErr != nil {
 				status["configurationError"] = configErr.Error()
+			} else {
+				_, source, keyErr := client.Credentials.KeyFor(settings.CredentialTarget())
+				status["endpoint"] = settings.Endpoint
+				status["keySource"] = source
+				status["keyAvailable"] = keyErr == nil
+				status["ready"] = keyErr == nil
+				if keyErr != nil {
+					status["keyError"] = keyErr.Error()
+				}
 			}
 			return a.print(status)
 		}})
@@ -93,12 +105,8 @@ func (a *app) providers() *cobra.Command {
 	}})
 	var keyStdin bool
 	connect := &cobra.Command{Use: "connect PROVIDER", Short: "Validate a provider connection before saving its settings and key", Args: oneArgument("providers connect")}
-	connect.Flags().BoolVar(&keyStdin, "key-stdin", false, "read a replacement API key from stdin, not the environment or saved store")
+	connect.Flags().BoolVar(&keyStdin, "key-stdin", false, "read a replacement API key from stdin; required to change a saved key's endpoint")
 	connect.RunE = func(cmd *cobra.Command, args []string) error {
-		provider, err := jev.Lookup(args[0])
-		if err != nil {
-			return err
-		}
 		client, err := a.client()
 		if err != nil {
 			return err
@@ -109,8 +117,19 @@ func (a *app) providers() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		key, source, keyErr := client.Credentials.Get(o.Provider, provider.KeyEnv)
-		if keyStdin || keyErr != nil {
+		settings, err := client.Configuration(o)
+		if err != nil {
+			return err
+		}
+		target := settings.CredentialTarget()
+		var key, source string
+		if !keyStdin {
+			key, source, err = client.Credentials.ConnectionKey(target)
+			if err != nil {
+				return err
+			}
+		}
+		if key == "" {
 			var b []byte
 			if f, ok := a.in.(*os.File); ok && term.IsTerminal(int(f.Fd())) && !keyStdin {
 				_, _ = fmt.Fprint(a.diagnostic, "API key: ")
@@ -128,19 +147,18 @@ func (a *app) providers() *cobra.Command {
 		if key == "" || strings.ContainsAny(key, "\r\n") {
 			return fault.New(fault.Usage, "API key must be a single non-empty line")
 		}
-		client.Key = key
-		if err = a.testConnection(cmd, client, o); err != nil {
+		if err = a.testConnection(cmd, client.WithKey(target, key), settings); err != nil {
 			return err
 		}
 		storedKey := ""
-		if source != "environment" {
+		if source == "input" {
 			storedKey = key
 		}
 		connection := credentials.Connection{Endpoint: o.Endpoint, Model: o.Model}
 		if connection.Model == "" {
 			connection.Model = o.DefaultModel
 		}
-		if err = client.Credentials.SaveConnection(o.Provider, storedKey, connection); err != nil {
+		if err = client.Credentials.SaveVerified(target, storedKey, connection); err != nil {
 			return err
 		}
 		return a.print(jev.Object{"ok": true, "provider": o.Provider, "verified": true, "keySource": source, "store": client.Credentials.Path})

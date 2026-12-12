@@ -108,21 +108,32 @@ func ParsePolicies(b []byte) (Policies, error) {
 		}
 		return nil
 	}
+	var ps Policies
 	switch b[0] {
 	case '{':
 		var p Policy
 		if err := decode(&p); err != nil {
 			return nil, err
 		}
-		return Policies{p}, nil
+		ps = Policies{p}
 	case '[':
-		var ps Policies
 		if err := decode(&ps); err != nil {
 			return nil, err
 		}
-		return ps, nil
+	default:
+		return nil, invalid
 	}
-	return nil, invalid
+	// Only explicit JSON policies come through here. The CLI can still use
+	// --answer on its own to select a value without requesting a gate.
+	if len(ps) == 0 {
+		return nil, fault.New(fault.Usage, "policy array must not be empty")
+	}
+	for _, p := range ps {
+		if !p.Active() {
+			return nil, fault.New(fault.Usage, "each policy needs at least one rule")
+		}
+	}
+	return ps, nil
 }
 
 // Select never guesses which answer matters in a multi-question recipe.

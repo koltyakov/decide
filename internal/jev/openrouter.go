@@ -87,24 +87,12 @@ func nativeImages(value any, provider, imageMode string) (bool, error) {
 // Option names are keys, not media content or image-part attributes.
 func questionImages(questions Object, provider, imageMode string) (bool, error) {
 	found := false
-	for _, spec := range questions {
-		q := spec.(map[string]any)
-		items := []any{q["instructions"]}
-		switch criteria := q["criteria"].(type) {
-		case map[string]any:
-			for _, item := range criteria {
-				items = append(items, item)
-			}
-		case []any:
-			items = append(items, criteria...)
+	for item := range questionValues(questions) {
+		ok, err := nativeImages(item, provider, imageMode)
+		if err != nil {
+			return false, err
 		}
-		for _, item := range items {
-			ok, err := nativeImages(item, provider, imageMode)
-			if err != nil {
-				return false, err
-			}
-			found = found || ok
-		}
+		found = found || ok
 	}
 	return found, nil
 }
@@ -113,23 +101,21 @@ func questionImages(questions Object, provider, imageMode string) (bool, error) 
 // image_url parts at their native positions, including whole-token references
 // inside strings. The request and its nested values are never mutated; changed
 // containers are copied, so a shared recipe stays reusable.
-func openRouterAssets(request Object, formats map[string]string) (Object, error) {
+func openRouterAssets(request Object, matcher *referenceMatcher) (Object, error) {
 	assets, _ := request["assets"].(map[string]any)
 	if len(assets) == 0 {
 		return request, nil
 	}
 	parts := map[string]Object{}
 	costs := map[string]int{}
-	refs := make([]string, 0, len(assets))
 	for reference, value := range assets {
-		data, _ := value.(map[string]any)["data_base64"].(string)
-		frame, _ := json.Marshal(imagePart(formats[reference], ""))
-		parts[reference] = imagePart(formats[reference], data)
+		asset := value.(map[string]any)
+		data, format := asset["data_base64"].(string), asset["format"].(string)
+		frame, _ := json.Marshal(imagePart(format, ""))
+		parts[reference] = imagePart(format, data)
 		// Base64 needs no JSON escaping, so the encoded size is exact.
 		costs[reference] = len(frame) + len(data) + 8
-		refs = append(refs, reference)
 	}
-	matcher := newReferenceMatcher(refs)
 	request = maps.Clone(request)
 	delete(request, "assets")
 	base, err := json.Marshal(request)

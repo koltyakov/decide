@@ -2,13 +2,12 @@ package jev
 
 import (
 	"maps"
-	"net"
-	"net/url"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/koltyakov/decide/internal/credentials"
 	"github.com/koltyakov/decide/internal/fault"
 )
 
@@ -101,7 +100,13 @@ type Options struct {
 	Attachments  []Attachment
 }
 
-func (o Options) resolve(request Object) (Options, string, error) {
+// CredentialTarget uses the fully resolved decision URL, never a catalog URL.
+func (o Options) CredentialTarget() credentials.Target {
+	p := providers[o.Provider]
+	return credentials.Target{Provider: o.Provider, KeyEnv: p.KeyEnv, Endpoint: o.Endpoint, DefaultEndpoint: p.Endpoint}
+}
+
+func (o Options) resolve(request Object) (Options, error) {
 	if o.Provider == "" {
 		o.Provider = envProvider()
 	}
@@ -110,12 +115,12 @@ func (o Options) resolve(request Object) (Options, string, error) {
 	}
 	p, err := Lookup(o.Provider)
 	if err != nil {
-		return o, "", err
+		return o, err
 	}
 	if o.Model == "" {
 		if value, exists := request["model"]; exists {
 			if !nonempty(value) {
-				return o, "", fault.New(fault.Usage, "model must be a non-empty string")
+				return o, fault.New(fault.Usage, "model must be a non-empty string")
 			}
 			o.Model = value.(string)
 		} else if o.Provider == "custom" {
@@ -129,16 +134,16 @@ func (o Options) resolve(request Object) (Options, string, error) {
 		o.Model = p.Model
 	}
 	if !nonempty(o.Model) {
-		return o, "", fault.New(fault.Usage, "model must be a non-empty string")
+		return o, fault.New(fault.Usage, "model must be a non-empty string")
 	}
 	if p.FamilyFor(o.Model) == "" {
-		return o, "", fault.New(fault.Usage, o.Provider+" decision model must be one of: "+strings.Join(slices.Sorted(maps.Keys(p.modelFamilies)), ", "))
+		return o, fault.New(fault.Usage, o.Provider+" decision model must be one of: "+strings.Join(slices.Sorted(maps.Keys(p.modelFamilies)), ", "))
 	}
 	if o.Provider == "cloudflare" && (o.Model != "typesafe/jev" || strings.Contains(o.Endpoint, "/ai/run/@cf/cloudflare/clef")) {
-		return o, "", fault.New(fault.Usage, "cloudflare targets Jev as typesafe/jev; for clef or clef-flash use --provider clef")
+		return o, fault.New(fault.Usage, "cloudflare targets Jev as typesafe/jev; for clef or clef-flash use --provider clef")
 	}
 	if o.Provider == "clef" && o.Model != "clef" && o.Model != "clef-flash" && o.Model != "clef-omni" {
-		return o, "", fault.New(fault.Usage, "clef supports clef, clef-flash, and clef-omni; for Jev use --provider cloudflare")
+		return o, fault.New(fault.Usage, "clef supports clef, clef-flash, and clef-omni; for Jev use --provider cloudflare")
 	}
 	if o.Endpoint == "" {
 		o.Endpoint = envEndpoint(o.Provider)
@@ -149,7 +154,7 @@ func (o Options) resolve(request Object) (Options, string, error) {
 		case "cloudflare", "clef":
 			account := os.Getenv("CLOUDFLARE_ACCOUNT_ID")
 			if !cloudflareAccount.MatchString(account) {
-				return o, "", fault.New(fault.Usage, o.Provider+" requires CLOUDFLARE_ACCOUNT_ID with 32 hexadecimal characters")
+				return o, fault.New(fault.Usage, o.Provider+" requires CLOUDFLARE_ACCOUNT_ID with 32 hexadecimal characters")
 			}
 			o.Endpoint = "https://api.cloudflare.com/client/v4/accounts/" + account + "/ai/run"
 			if o.Provider == "clef" {
@@ -157,16 +162,16 @@ func (o Options) resolve(request Object) (Options, string, error) {
 			}
 		}
 	}
-	if err := validateEndpoint(o.Endpoint); err != nil {
-		return o, "", err
+	if err := credentials.ValidateEndpoint(o.Endpoint); err != nil {
+		return o, err
 	}
 	if o.Compression == "" {
 		o.Compression = "none"
 	}
 	if err := validateCompression(o.Compression, p.CapabilitiesFor(o.Model)); err != nil {
-		return o, "", err
+		return o, err
 	}
-	return o, p.KeyEnv, nil
+	return o, nil
 }
 
 func (p Provider) FamilyFor(model string) string {
@@ -193,18 +198,4 @@ func (p Provider) CapabilitiesFor(model string) Capabilities {
 		c.Box = false
 	}
 	return c
-}
-
-func validateEndpoint(endpoint string) error {
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return fault.New(fault.Usage, "endpoint must be an absolute HTTPS URL without credentials, query, or fragment")
-	}
-	if u.Scheme == "http" {
-		ip := net.ParseIP(u.Hostname())
-		if u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
-			return fault.New(fault.Usage, "HTTP endpoints are allowed only on loopback; use HTTPS")
-		}
-	}
-	return nil
 }

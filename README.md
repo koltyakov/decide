@@ -70,7 +70,7 @@ decide providers status
 decide capabilities
 ```
 
-`connect` uses an environment or saved key, or prompts for one. It verifies the connection before saving; failed verification leaves saved settings untouched. Keep keys out of command arguments and agent chat.
+`connect` uses an environment or saved key, or prompts for one. It verifies the connection before saving; failed verification leaves saved settings untouched. Saved keys are tied to the verified endpoint. To change it, pass `--key-stdin` to `providers connect` and supply a replacement key through stdin. Keep keys out of command arguments and agent chat.
 
 Decide defaults to TypeSafe's `jev-latest`. Run `decide providers list` to see other providers. To choose a model when connecting, pass `--model MODEL_ID`. The [provider guide](docs/providers.md) lists model IDs, credentials, and which models support images and Box.
 

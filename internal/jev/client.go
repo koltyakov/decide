@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,16 +25,14 @@ type Client struct {
 	HTTP        *http.Client
 	Timeout     time.Duration
 	Version     string
-	// Key is an in-memory credential for connection tests and preloaded
-	// batches, never a CLI argument.
-	Key string
+	keyTarget   credentials.Target
+	apiKey      string
 }
 
 type Prepared struct {
 	Questions         Object
 	payload           Object
 	options           Options
-	keyEnv            string
 	headers           http.Header
 	body              []byte
 	uncompressedBytes int
@@ -69,10 +68,9 @@ func (p *Prepared) Summary() Object {
 type Recipe struct {
 	base         Object
 	options      Options
-	keyEnv       string
 	capabilities Capabilities
-	formats      map[string]string
-	pending      []string // asset references not found in questions
+	matcher      *referenceMatcher
+	pending      map[string]bool // asset references not found in questions
 	images, box  bool
 }
 
@@ -155,7 +153,7 @@ func newRecipe(payload Object, options Options) (*Recipe, error) {
 	if err := validateRecipe(payload); err != nil {
 		return nil, err
 	}
-	o, keyEnv, err := options.resolve(payload)
+	o, err := options.resolve(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -181,21 +179,27 @@ func newRecipe(payload Object, options Options) (*Recipe, error) {
 	if o.Provider == "openrouter" {
 		rules = openRouterRules
 	}
-	formats, err := bindAssets(payload, o.Attachments, rules)
+	o.Attachments = slices.Clone(o.Attachments)
+	pending, err := bindAssets(payload, o.Attachments, rules)
 	if err != nil {
 		return nil, err
 	}
-	refs := make([]string, 0, len(formats))
-	for ref := range formats {
-		refs = append(refs, ref)
+	matcher := newReferenceMatcher(pending, o.Provider == "openrouter")
+	if matcher != nil {
+		for value := range questionValues(questions) {
+			matcher.collect(value, pending)
+			if len(pending) == 0 {
+				break
+			}
+		}
 	}
 	box := false
 	for _, value := range questions {
 		box = box || value.(map[string]any)["type"] == "box"
 	}
 	delete(payload, "state")
-	return &Recipe{base: payload, options: o, keyEnv: keyEnv, capabilities: capabilities, formats: formats,
-		pending: unreferenced(refs, questionValues(questions)...), images: images, box: box}, nil
+	return &Recipe{base: payload, options: o, capabilities: capabilities, matcher: matcher,
+		pending: pending, images: images, box: box}, nil
 }
 
 // prepare encodes state, which the caller has copied and validated.
@@ -211,12 +215,16 @@ func (r *Recipe) prepare(state any) (*Prepared, error) {
 	if err := validateImages(r.options, r.capabilities, images, r.box); err != nil {
 		return nil, err
 	}
-	if len(unreferenced(r.pending, state)) > 0 {
-		return nil, errUnreferencedAsset
+	if len(r.pending) > 0 {
+		pending := maps.Clone(r.pending)
+		r.matcher.collect(state, pending)
+		if len(pending) > 0 {
+			return nil, errUnreferencedAsset
+		}
 	}
 	payload := maps.Clone(r.base)
 	payload["state"] = state
-	payload, headers, err := providerRequest(payload, r.options, r.formats)
+	payload, headers, err := providerRequest(payload, r.options, r.matcher)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +251,7 @@ func (r *Recipe) prepare(state any) (*Prepared, error) {
 	if r.options.Compression != "none" {
 		headers.Set("Content-Encoding", r.options.Compression)
 	}
-	return &Prepared{Questions: r.Questions(), payload: payload, options: r.options, keyEnv: r.keyEnv, headers: headers, body: b, uncompressedBytes: uncompressedBytes}, nil
+	return &Prepared{Questions: r.Questions(), payload: payload, options: r.options, headers: headers, body: b, uncompressedBytes: uncompressedBytes}, nil
 }
 
 func (c Client) Evaluate(ctx context.Context, request Object, options Options) (Object, error) {
@@ -260,7 +268,7 @@ func (c Client) Evaluate(ctx context.Context, request Object, options Options) (
 
 // Execute sends a prepared request once. Prepared requests contain no credentials.
 func (c Client) Execute(ctx context.Context, p *Prepared) (Object, error) {
-	key, err := c.key(p.options.Provider, p.keyEnv)
+	key, err := c.key(p.options.CredentialTarget())
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +315,7 @@ func (c Client) Models(ctx context.Context, options Options) (Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	o, keyEnv, err := options.resolve(Object{})
+	o, err := options.resolve(Object{})
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +327,7 @@ func (c Client) Models(ctx context.Context, options Options) (Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, err := c.key(o.Provider, keyEnv)
+	key, err := c.key(o.CredentialTarget())
 	if err != nil {
 		return nil, err
 	}
@@ -364,17 +372,27 @@ func catalogRoute(o Options) (endpoint, list, id string, err error) {
 // store for every record. A lookup failure leaves the client unchanged and is
 // reported by each Execute call as before.
 func (c Client) Preload(r *Recipe) Client {
-	if key, err := c.key(r.options.Provider, r.keyEnv); err == nil {
-		c.Key = key
+	target := r.options.CredentialTarget()
+	if key, err := c.key(target); err == nil {
+		return c.WithKey(target, key)
 	}
 	return c
 }
 
-func (c Client) key(provider, env string) (string, error) {
-	if c.Key != "" {
-		return c.Key, nil
+// WithKey scopes an in-memory connection probe or batch key to one route.
+func (c Client) WithKey(target credentials.Target, key string) Client {
+	c.keyTarget, c.apiKey = target, key
+	return c
+}
+
+func (c Client) key(target credentials.Target) (string, error) {
+	if c.apiKey != "" {
+		if c.keyTarget != target {
+			return "", fault.New(fault.Auth, "API key does not match the selected provider endpoint")
+		}
+		return c.apiKey, nil
 	}
-	key, _, err := c.Credentials.Get(provider, env)
+	key, _, err := c.Credentials.KeyFor(target)
 	return key, err
 }
 
@@ -416,8 +434,7 @@ func (c Client) Configuration(options Options) (Options, error) {
 	if err != nil {
 		return resolved, err
 	}
-	resolved, _, err = resolved.resolve(Object{})
-	return resolved, err
+	return resolved.resolve(Object{})
 }
 
 func (c Client) send(ctx context.Context, method, endpoint string, headers http.Header, body []byte) (Object, error) {

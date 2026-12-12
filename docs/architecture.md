@@ -30,7 +30,7 @@ Single primitives use the question key `answer`. Multi-question calls require ex
 
 ## Provider connections
 
-The private store holds per-provider keys, connection settings, and a default provider in one atomic document. `connect` tests an entered key in memory and commits only after success. Official and DigitalOcean verification use authenticated models GETs; other providers use a small decision POST. OpenRouter's public catalog is not used as proof of key validity. A failed verification doesn't mutate saved settings. Environment credentials aren't copied into the file.
+The private store holds per-provider keys, connection settings, and a default provider in one atomic document. `connect` tests an entered key in memory and commits only after success. Each stored key is read with its verified decision URL from the same snapshot. `connect` rechecks that binding under the write lock before keeping a stored key. Official and DigitalOcean verification use authenticated models GETs; other providers use a small decision POST. OpenRouter's public catalog is not used as proof of key validity. A failed verification doesn't mutate saved settings. Environment credentials aren't copied into the file.
 
 Selection is explicit flag, process environment, saved default, then official. Endpoint and model overrides preserve request model precedence. CLI and MCP read the same connection settings. The store lives under `decide`, not another CLI's config directory, and there is no implicit credential migration.
 
@@ -38,7 +38,7 @@ The provider registry owns default model IDs, model family, and capabilities. Je
 
 ## Images and batches
 
-Only explicit CLI file flags read paths. Raw JSON and MCP arguments never trigger local file access. Primitive image calls generate opaque references and named state; System One file attachments use references already in the request.
+Only explicit CLI file flags and request-file arguments read paths. Raw JSON and MCP arguments never trigger local file access. Single requests and batches share a cancellable input reader. On Unix it checks pipe and socket readiness so Ctrl+C can interrupt a read even while the writer remains open. Primitive image calls generate opaque references and named state; System One file attachments use references already in the request.
 
 File attachments use multipart with JSON first on official/custom, inline base64 on AI/ML API, Cloudflare Jev, and LLM Gateway, and inline `image_url` parts on supported OpenRouter Jev models. OpenRouter's adapter replaces references in state/instructions/criteria because that API otherwise ignores the assets map. Direct native image parts are validated too. Reference expansion has a bounded safety budget before encoding; actual body sizes are checked afterward. Images are validated for each provider's dimensions, animation, bytes, references, and opt-in requirements. Bodies are buffered rather than uploaded by unowned pipe goroutines. Pixels are not resized or re-encoded. Server-side image processing and token limits can still reject a locally valid request.
 

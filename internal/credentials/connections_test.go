@@ -1,9 +1,57 @@
 package credentials
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/koltyakov/decide/internal/fault"
 )
+
+func TestVerifiedBindingAndConcurrentReconnect(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "credentials.json")}
+	t.Setenv("TEST_KEY", "")
+	a := Target{Provider: "cloudflare", KeyEnv: "TEST_KEY", Endpoint: "https://example.org/account-a"}
+	b := a
+	b.Endpoint = "https://example.org/account-b"
+	if err := s.SaveVerified(a, "first", Connection{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.KeyFor(b); fault.Code(err) != fault.Auth {
+		t.Fatal("implicit account change reused stored key", err)
+	}
+	t.Setenv("TEST_KEY", "temporary")
+	if key, source, err := s.KeyFor(b); err != nil || key != "temporary" || source != "environment" {
+		t.Fatal("temporary environment override failed", err)
+	}
+	if err := s.SaveVerified(b, "second", Connection{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveVerified(a, "", Connection{}); fault.Code(err) != fault.Auth {
+		t.Fatal("stale verification changed the binding", err)
+	}
+	t.Setenv("TEST_KEY", "")
+	if key, _, err := s.KeyFor(b); err != nil || key != "second" {
+		t.Fatal("replacement was not preserved", err)
+	}
+}
+
+func TestLegacyKeyOnlyMatchesFixedDefault(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "credentials.json")}
+	t.Setenv("TEST_KEY", "")
+	if err := os.WriteFile(s.Path, []byte(`{"providers":{"official":"legacy"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := Target{Provider: "official", KeyEnv: "TEST_KEY", DefaultEndpoint: "https://example.org/systemone"}
+	target.Endpoint = target.DefaultEndpoint
+	if key, _, err := s.KeyFor(target); err != nil || key != "legacy" {
+		t.Fatal("legacy default no longer works", err)
+	}
+	target.Endpoint = "https://override.example.org/systemone"
+	if _, _, err := s.KeyFor(target); fault.Code(err) != fault.Auth {
+		t.Fatal("legacy key followed override", err)
+	}
+}
 
 func TestConnectionLifecycle(t *testing.T) {
 	s := Store{Path: filepath.Join(t.TempDir(), "credentials.json")}

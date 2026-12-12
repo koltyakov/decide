@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/jpeg"
 	"net/http"
 	"strings"
 	"sync"
@@ -45,6 +47,92 @@ func TestAssetsMustBeReferencedAsWholeTokens(t *testing.T) {
 	request["state"] = "the photo, please"
 	if _, err := jev.Prepare(request, jev.Options{Images: true}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOverlappingReferencesMustEachWinAMatch(t *testing.T) {
+	short := base64.StdEncoding.EncodeToString(testutil.PNG(t, 280, 280))
+	long := base64.StdEncoding.EncodeToString(testutil.PNG(t, 300, 300))
+	for _, provider := range []string{"official", "openrouter"} {
+		for _, instructions := range []string{"Compare them", "Compare with photo.jpg"} {
+			request := jev.Question("noul", "", instructions, nil)
+			request["assets"] = jev.Object{
+				"photo":     jev.Object{"format": "png", "data_base64": short},
+				"photo.jpg": jev.Object{"format": "png", "data_base64": long},
+			}
+			recipe, err := jev.NewRecipe(request, jev.Options{Provider: provider, Images: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, state := range []string{"photo.jpg", "See photo.jpg twice: photo.jpg."} {
+				if _, err := recipe.Prepare(state); fault.Code(err) != fault.Usage {
+					t.Fatalf("%s: one token satisfied both references in %q: %v", provider, state, err)
+				}
+			}
+			p, err := recipe.Prepare("See photo.jpg and photo.")
+			if err != nil {
+				t.Fatal(provider, err)
+			}
+			if provider == "openrouter" {
+				parts := p.Preview()["request"].(jev.Object)["state"].([]any)
+				if len(parts) != 5 || parts[2] != " and " {
+					t.Fatal("overlap changed surrounding text")
+				}
+				for i, want := range []string{long, short} {
+					url := parts[2*i+1].(jev.Object)["image_url"].(jev.Object)["url"]
+					if url != "data:image/png;base64,"+want {
+						t.Fatalf("wrong image at position %d", i)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestDeclaredImageFormatMatchesBytes(t *testing.T) {
+	var jpg bytes.Buffer
+	if err := jpeg.Encode(&jpg, image.NewGray(image.Rect(0, 0, 280, 280)), nil); err != nil {
+		t.Fatal(err)
+	}
+	png := testutil.PNG(t, 280, 280)
+	for _, tc := range []struct {
+		format string
+		data   []byte
+		valid  bool
+	}{
+		{"jpg", png, false}, {"jpeg", png, false}, {"png", jpg.Bytes(), false},
+		{"jpg", jpg.Bytes(), true}, {"jpeg", jpg.Bytes(), true},
+	} {
+		for _, inline := range []bool{false, true} {
+			options := jev.Options{Provider: "official", Images: true}
+			request := jev.Question("noul", "ref", "Q?", nil)
+			asset := jev.Object{"format": tc.format, "data_base64": base64.StdEncoding.EncodeToString(tc.data)}
+			if inline {
+				request["assets"] = jev.Object{"ref": asset}
+			} else {
+				options.Attachments = []jev.Attachment{{Reference: "ref", Format: tc.format, Data: tc.data}}
+			}
+			p, err := jev.Prepare(request, options)
+			if !tc.valid {
+				if fault.Code(err) != fault.Usage {
+					t.Fatalf("accepted mismatched %s, inline=%v: %v", tc.format, inline, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			preview := p.Preview()
+			if preview["request"].(jev.Object)["assets"].(jev.Object)["ref"].(jev.Object)["format"] != "jpeg" {
+				t.Fatal("JPEG format not normalized")
+			}
+			if !inline && preview["uploads"].([]jev.Object)[0]["format"] != "jpeg" {
+				t.Fatal("JPEG upload format not normalized")
+			}
+			if asset["format"] != tc.format || (!inline && options.Attachments[0].Format != tc.format) {
+				t.Fatal("format normalization mutated caller input")
+			}
+		}
 	}
 }
 

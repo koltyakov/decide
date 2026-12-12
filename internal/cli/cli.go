@@ -35,9 +35,12 @@ func New(version string, in io.Reader, out, diagnostic io.Writer) *cobra.Command
 		SilenceUsage: true, SilenceErrors: true,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			if a.timeout <= 0 {
 				return fault.New(fault.Usage, "timeout must be positive")
+			}
+			if cmd.Flags().Changed("endpoint") && a.options.Endpoint == "" {
+				return fault.New(fault.Usage, "--endpoint requires a URL")
 			}
 			return nil
 		},

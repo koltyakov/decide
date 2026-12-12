@@ -1,13 +1,15 @@
 package cli
 
 import (
+	"context"
+
 	"github.com/koltyakov/decide/internal/fault"
 	"github.com/koltyakov/decide/internal/jev"
 	"github.com/spf13/cobra"
 )
 
-func (a *app) recipe(path string) (jev.Object, error) {
-	b, err := a.readFile(path)
+func (a *app) recipe(ctx context.Context, path string) (jev.Object, error) {
+	b, err := a.readFile(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +39,7 @@ func (a *app) systemOne() *cobra.Command {
 		if (args[0] == "-" && (stdinState || imageUsesStdin(images))) || (stdinState && imageUsesStdin(images)) {
 			return fault.New(fault.Usage, "stdin can supply only one of recipe, state, or image")
 		}
-		request, err := a.recipe(args[0])
+		request, err := a.recipe(cmd.Context(), args[0])
 		if err != nil {
 			return err
 		}
@@ -47,7 +49,7 @@ func (a *app) systemOne() *cobra.Command {
 				return err
 			}
 		}
-		attachments, _, err := a.images(images, false)
+		attachments, _, err := a.images(cmd.Context(), images, false)
 		if err != nil {
 			return err
 		}

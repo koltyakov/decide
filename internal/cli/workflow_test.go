@@ -68,7 +68,7 @@ func TestRecipeStateReplacementAndValueSelection(t *testing.T) {
 	}
 }
 
-func TestNullPolicyMembersFailBeforeProviderCall(t *testing.T) {
+func TestEmptyAndNullPoliciesFailBeforeProviderCall(t *testing.T) {
 	_ = testutil.Client(t)
 	var calls atomic.Int32
 	s := testutil.API(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -76,6 +76,7 @@ func TestNullPolicyMembersFailBeforeProviderCall(t *testing.T) {
 		testutil.Reply(t, w, jev.Object{"answers": jev.Object{"answer": jev.Object{"noul": 0.8}}})
 	})
 	for _, policy := range []string{
+		`[]`, `{}`, `{"answer":"answer"}`, `[{}]`, `[{"answer":"answer"}]`, `[{"atLeast":0.5},{}]`,
 		`{"atLeast":null}`, `{"atLeast":0.5,"atMost":null}`, `[{"minConfidence":null}]`,
 		`{"is":null}`, `{"answer":null,"atLeast":0.5}`,
 	} {
@@ -83,6 +84,10 @@ func TestNullPolicyMembersFailBeforeProviderCall(t *testing.T) {
 		if err == nil || fault.Code(err) != fault.Usage || out != "" || calls.Load() != 0 {
 			t.Fatalf("policy %s: err=%v stdout=%q calls=%d", policy, err, out, calls.Load())
 		}
+	}
+	out, _, err := execute(t, nil, "noul", "--instructions", "Q?", "--state", "x", "--answer", "answer", "--output", "value", "--endpoint", s.URL)
+	if err != nil || out != "0.8\n" || calls.Load() != 1 {
+		t.Fatalf("standalone answer selection: %q %v calls=%d", out, err, calls.Load())
 	}
 }
 

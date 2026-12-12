@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +62,19 @@ func TestBatchSlowRecordDoesNotIdleOtherSlots(t *testing.T) {
 	for i, row := range result {
 		if row.Index != i || !row.OK {
 			t.Fatal("slow record blocked the window or reordered output", out)
+		}
+	}
+}
+
+func TestBatchEmptyOnlyFailedDoesNotSendRecords(t *testing.T) {
+	_ = testutil.Client(t)
+	recipe := writeRecipe(t, `{"questions":{"a":{"type":"noul"}}}`)
+	var calls atomic.Int32
+	s := testutil.API(t, func(_ http.ResponseWriter, _ *http.Request) { calls.Add(1) })
+	for _, path := range []string{"", "  "} {
+		out, _, err := execute(t, []byte("\"one\"\n\"two\"\n"), "batch", recipe, "--endpoint", s.URL, "--only-failed", path)
+		if fault.Code(err) != fault.Usage || out != "" || calls.Load() != 0 {
+			t.Fatalf("empty --only-failed: err=%v stdout=%q calls=%d", err, out, calls.Load())
 		}
 	}
 }

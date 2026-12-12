@@ -53,7 +53,10 @@ func Server(client jev.Client, defaults jev.Options, version string) *mcp.Server
 		questionTypes = append(questionTypes, q)
 	}
 	question := jev.Object{"oneOf": questionTypes}
-	rules := jev.Object{"type": "object", "additionalProperties": false, "properties": jev.Object{
+	rules := jev.Object{"type": "object", "additionalProperties": false, "anyOf": []any{
+		jev.Object{"required": []string{"atLeast"}}, jev.Object{"required": []string{"atMost"}},
+		jev.Object{"required": []string{"is"}}, jev.Object{"required": []string{"minConfidence"}},
+	}, "properties": jev.Object{
 		"answer":  text("Named question to gate. Required when there are multiple questions."),
 		"atLeast": jev.Object{"type": "number", "minimum": 0, "description": "Minimum noul probability or score"},
 		"atMost":  jev.Object{"type": "number", "minimum": 0, "description": "Maximum noul probability or score"},
@@ -62,7 +65,7 @@ func Server(client jev.Client, defaults jev.Options, version string) *mcp.Server
 		}},
 		"minConfidence": jev.Object{"type": "number", "minimum": 0, "maximum": 1, "description": "Minimum confidence for choice, score, or box. Noul uses atLeast or atMost instead."},
 	}}
-	policy := jev.Object{"description": "Optional local acceptance rules: one policy object, or an array of policies for several answers. No implicit thresholds; every rule of every policy must pass. Missing confidence fails closed.", "anyOf": []any{
+	policy := jev.Object{"description": "Optional local acceptance rules: one policy object or a non-empty array. Each policy needs at least one rule. Every rule must pass. Missing confidence fails closed.", "anyOf": []any{
 		rules, jev.Object{"type": "array", "minItems": 1, "maxItems": decision.MaxPolicies, "items": rules},
 	}}
 	for _, kind := range []string{"noul", "choice", "score", "box", "systemone"} {

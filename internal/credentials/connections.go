@@ -11,6 +11,9 @@ import (
 type Connection struct {
 	Endpoint string `json:"endpoint,omitempty"`
 	Model    string `json:"model,omitempty"`
+	// Keep the verified URL separate from overrides, since some providers
+	// derive the endpoint from the current account and model.
+	KeyEndpoint string `json:"keyEndpoint,omitempty"`
 }
 
 type Connections struct {
@@ -41,39 +44,73 @@ func (s Store) Connections() (Connections, error) {
 	return connections(root)
 }
 
-// SaveConnection saves the key, connection settings, and first default atomically.
-// A blank key means credentials remain in the environment, not that a key is removed.
+// SaveConnection stores a fixed override or a provider's implicit default.
 func (s Store) SaveConnection(name, key string, connection Connection) error {
+	target := Target{Provider: name, Endpoint: connection.Endpoint}
+	if target.Endpoint == "" {
+		return s.saveConnection(target, key, connection)
+	}
+	return s.SaveVerified(target, key, connection)
+}
+
+// SaveVerified commits the verified route, settings and first default together.
+// Only an explicitly entered replacement key can change an existing binding.
+func (s Store) SaveVerified(target Target, key string, connection Connection) error {
+	if connection.Endpoint != "" && connection.Endpoint != target.Endpoint {
+		return fault.New(fault.Usage, "connection endpoint differs from the verified endpoint")
+	}
+	if err := ValidateEndpoint(target.Endpoint); err != nil {
+		return err
+	}
+	return s.saveConnection(target, key, connection)
+}
+
+func (s Store) saveConnection(target Target, key string, connection Connection) error {
+	name := target.Provider
 	key = strings.TrimSpace(key)
 	if strings.ContainsAny(key, "\r\n") {
 		return fault.New(fault.Usage, "API key must be one line")
 	}
-	return s.editConnections(func(c *Connections, keys map[string]string) {
+	return s.editConnections(func(c *Connections, keys map[string]string) error {
 		if key != "" {
 			keys[name] = key
+		} else if keys[name] != "" {
+			// Recheck after verification in case another process reconnected.
+			if err := target.check(c.Providers[name]); err != nil {
+				return err
+			}
+		}
+		connection.KeyEndpoint = ""
+		if keys[name] != "" {
+			connection.KeyEndpoint = target.Endpoint
 		}
 		c.Providers[name] = connection
 		if c.Default == "" {
 			c.Default = name
 		}
+		return nil
 	})
 }
 
 func (s Store) Use(name string) error {
-	return s.editConnections(func(c *Connections, _ map[string]string) { c.Default = name })
+	return s.editConnections(func(c *Connections, _ map[string]string) error {
+		c.Default = name
+		return nil
+	})
 }
 
 func (s Store) Disconnect(name string) error {
-	return s.editConnections(func(c *Connections, keys map[string]string) {
+	return s.editConnections(func(c *Connections, keys map[string]string) error {
 		delete(c.Providers, name)
 		delete(keys, name)
 		if c.Default == name {
 			c.Default = ""
 		}
+		return nil
 	})
 }
 
-func (s Store) editConnections(edit func(*Connections, map[string]string)) error {
+func (s Store) editConnections(edit func(*Connections, map[string]string) error) error {
 	unlock, err := store.Lock(s.Path)
 	if err != nil {
 		return err
@@ -87,7 +124,9 @@ func (s Store) editConnections(edit func(*Connections, map[string]string)) error
 	if err != nil {
 		return err
 	}
-	edit(&c, keys)
+	if err := edit(&c, keys); err != nil {
+		return err
+	}
 	root["defaultProvider"], err = json.Marshal(c.Default)
 	if err != nil {
 		return err
