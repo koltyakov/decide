@@ -40,6 +40,7 @@ func run() error {
 	dir := flag.String("out", "dist", "release output directory")
 	check := flag.Bool("check", false, "verify an existing release bundle")
 	binary := flag.String("binary", "", "build a native binary only")
+	signedDarwin := flag.Bool("signed-darwin", false, "use notarized Darwin files already in --out and verify the signing job digests")
 	version := flag.String("version", "dev", "embedded CLI version")
 	platforms := flag.String("platforms", "linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64", "comma-separated release platforms")
 	flag.Parse()
@@ -72,14 +73,20 @@ func run() error {
 	for i := range m.Assets {
 		a := &m.Assets[i]
 		path := filepath.Join(*dir, a.File)
-		fmt.Fprintln(os.Stderr, "building", a.OS+"/"+a.Arch)
-		if err := buildBinary(path, a.OS, a.Arch, *version); err != nil {
-			return err
+		prebuilt := *signedDarwin && a.OS == "darwin"
+		if !prebuilt {
+			fmt.Fprintln(os.Stderr, "building", a.OS+"/"+a.Arch)
+			if err := buildBinary(path, a.OS, a.Arch, *version); err != nil {
+				return err
+			}
 		}
 		var err error
 		a.Size, a.SHA256, err = digest(path)
 		if err != nil {
 			return err
+		}
+		if prebuilt && a.SHA256 != os.Getenv("SIGNED_"+strings.ToUpper(a.Arch)+"_SHA256") {
+			return fmt.Errorf("missing or mismatched notarized digest for %s", a.File)
 		}
 	}
 	b, err := json.MarshalIndent(m, "", "  ")
