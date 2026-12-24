@@ -91,3 +91,168 @@ test "images need an opt-in, a supporting provider and valid pixels" {
         }
     }
 }
+
+test "gateway routes translate the request and the answer" {
+    provide { std.sys.Random.Live } {
+        let sent = ask(yes_no("s"), Options { provider: "openrouter" }, 200, ANSWER)?
+        assert sent.url == "https://openrouter.ai/api/alpha/decisions" && sent.authorization == "Bearer key-for-openrouter"
+        assert sent.body.contains("\"model\":\"~typesafe/jev-latest\"") && sent.result is .Ok(_)
+
+        let vercel = "{\"answers\":{\"answer\":{\"type\":\"boolean\",\"probability\":0.25}},\"usage\":{\"tokens\":7}}"
+        let sent = ask(yes_no("s"), Options { provider: "vercel" }, 200, vercel)?
+        assert sent.url == "https://ai-gateway.vercel.sh/v4/ai/evaluation-model" && sent.authorization == "Bearer key-for-vercel"
+        assert sent.body.contains("\"type\":\"boolean\"") && !sent.body.contains("\"model\"")
+        assert (move sent.result)?.to_text(decide.json.WIRE) == "{\"answers\":{\"answer\":{\"noul\":0.25}},\"usage\":{\"tokens\":7}}"
+
+        let options = Options { provider: "custom", endpoint: "https://api.example/v1/systemone", model: "mine" }
+        let sent = ask(yes_no("s"), move options, 200, ANSWER)?
+        assert sent.url == "https://api.example/v1/systemone" && sent.authorization == "Bearer key-for-custom"
+        assert sent.body.contains("\"model\":\"mine\"") && sent.result is .Ok(_)
+        // There is no built-in endpoint to fall back to.
+        let sent = ask(yes_no("s"), Options { provider: "custom" }, 200, ANSWER)?
+        assert sent.calls == 0 && sent.result is .Err(_)
+    }
+}
+
+test "contradictory provider replies are failures" {
+    provide { std.sys.Random.Live } {
+        for (provider, reply) in [
+            ("clef", ANSWER), ("clef", "{\"success\":false,\"result\":$ANSWER}"), ("clef", "{\"success\":\"true\",\"result\":$ANSWER}")
+            ("clef", "{\"success\":true,\"result\":null}"), ("cloudflare", "{\"success\":false,\"answers\":{\"answer\":{\"noul\":0.8}}}")
+            ("cloudflare", "{\"errors\":[],\"answers\":{\"answer\":{\"noul\":0.8}}}")
+            ("vercel", "{\"answers\":{\"answer\":{\"type\":\"boolean\",\"probability\":2}}}")
+            ("vercel", "{\"answers\":{\"answer\":{\"type\":\"boolean\",\"noul\":0.8}}}")
+            ("openrouter", "{\"error\":{\"message\":\"secret detail\"}}")
+        ] {
+            let sent = ask(yes_no("s"), Options { provider: provider.clone() }, 200, reply)?
+            assert sent.calls == 1
+            assert sent.result.err() is .Some(e) && !e.message.contains("secret detail")
+        }
+    }
+}
+
+test "compression keeps the request and applies its limits" {
+    provide { std.sys.Random.Live } {
+        let env = std.sys.EnvMap.empty()
+        let plain = prepare(yes_no("s"), Options { provider: "official" }, env)?
+        assert plain.compression == "none" && plain.body.len() == plain.uncompressed_bytes
+        for mode in ["gzip", "x-gzip", "zstd"] {
+            let p = prepare(yes_no("s"), Options { provider: "official", compression: mode.clone() }, env)?
+            assert p.headers.contains(Header { name: "Content-Encoding", value: mode.clone() })
+            assert p.uncompressed_bytes == plain.body.len()
+            let back = if mode == "zstd" { std.compress.zstd.decompress(p.body, 65_536)? } else { std.compress.gzip.decompress(p.body, 65_536)? }
+            assert back == plain.body
+        }
+        assert (try prepare(yes_no("s"), Options { provider: "official", compression: "br" }, env)).err() is .Some(_)
+        assert (try prepare(yes_no("s"), Options { provider: "openrouter", compression: "gzip" }, env)).err() is .Some(_)
+        // Compressing well does not raise the limit on the original body.
+        assert (try compress_body(Vec.filled(MAX_BYTES + 1, 97), "zstd")).err() is .Some(_)
+    }
+}
+
+/// An opted-in request with one image called `photo`.
+priv fn with_photo(provider: str, move request: decide.json.Json, data: [u8]) -> Prepared needs { std.sys.Random } fails { decide.fault.Error } {
+    let options = Options { provider: provider.clone(), images: true, attachments: [load_image("photo", data.to_vec())?] }
+    prepare(move request, move options, std.sys.EnvMap.empty())?
+}
+
+test "an image must be referenced as a whole word" {
+    provide { std.sys.Random.Live } {
+        let data = png(300, 300)?
+        for (state, found) in [
+            ("photo", true), ("Look at (photo).", true), ("photo-2 then photo", true)
+            ("photography", false), ("photo-2", false), ("my_photo", false), ("Photo", false), ("éphoto", false)
+        ] {
+            assert (try with_photo("official", yes_no(state), data)) is .Ok(_) == found
+        }
+        // A key is not content, but criteria are.
+        assert (try with_photo("official", decide_on("{\"photo\":\"x\"}")?, data)).err() is .Some(_)
+        assert (try with_photo("official", decide_on("{\"a\":\"photo\"}")?, data)) is .Ok(_)
+    }
+}
+
+priv fn decide_on(criteria: str) -> decide.json.Json fails { decide.fault.Error } {
+    let text = "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":$criteria}}}"
+    decode(std.bytes.of_str(text).view_of())?
+}
+
+test "longer references win and OpenRouter gets inline parts" {
+    provide { std.sys.Random.Live } {
+        let options = Options { provider: "openrouter", images: true, attachments: [
+            load_image("photo", png(300, 300)?)?, load_image("photo two", png(301, 300)?)?
+        ] }
+        let p = prepare(yes_no("See photo two, then photo."), move options, std.sys.EnvMap.empty())?
+        assert p.payload.lacks("assets")
+        let .Some(.List(state)) = p.payload.get("state") else { return assert false }
+        assert state.len() == 5
+        assert state[0].as_str() is .Some("See ") && state[2].as_str() is .Some(", then ") && state[4].as_str() is .Some(".")
+        assert state[1].is_str("type", "image_url") && state[3].is_str("type", "image_url")
+        assert state[1].to_text(decide.json.WIRE) != state[3].to_text(decide.json.WIRE)
+        // The summary keeps the shape but not the pixels.
+        let full = p.preview(false).to_text(decide.json.WIRE)
+        let summary = p.preview(true).to_text(decide.json.WIRE)
+        assert full.contains("iVBORw0KGgo") && !summary.contains("iVBORw0KGgo") && summary.contains("image bytes]")
+    }
+}
+
+test "image types must match their bytes" {
+    provide { std.sys.Random.Live } {
+        let data = png(300, 300)?
+        let options = Options { provider: "official", images: true, attachments: [Attachment { reference: "photo", format: "jpeg", data: data.clone() }] }
+        assert (try prepare(yes_no("photo"), move options, std.sys.EnvMap.empty())).err() is .Some(_)
+        let encoded = std.enc.base64_str(data, .Standard)
+        for (format, accepted) in [("png", true), ("jpeg", false), ("gif", false)] {
+            let text = "{\"state\":\"photo\",\"assets\":{\"photo\":{\"format\":\"$format\",\"data_base64\":\"$encoded\"}},\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+            let options = Options { provider: "official", images: true }
+            assert (try prepare(decode(std.bytes.of_str(text).view_of())?, move options, std.sys.EnvMap.empty())) is .Ok(_) == accepted
+        }
+        // Gateways take data URLs, never remote ones.
+        for (url, accepted) in [
+            ("data:image/png;base64,$encoded", true), ("data:image/jpeg;base64,$encoded", false), ("https://example.org/a.png", false)
+        ] {
+            let text = "{\"state\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$url\"}}],\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+            let options = Options { provider: "openrouter", images: true }
+            assert (try prepare(decode(std.bytes.of_str(text).view_of())?, move options, std.sys.EnvMap.empty())) is .Ok(_) == accepted
+        }
+    }
+}
+
+test "box uploads its image and checks the returned edges" {
+    provide { std.sys.Random.Live } {
+        let find = question("box", decide.json.text("photo"), decide.json.text("Find it"))
+        let data = png(300, 300)?
+        let p = with_photo("official", find.clone(), data)?
+        assert p.headers.contains(Header { name: "Typesafe-Danger-Zone-Images", value: "true" })
+        assert p.headers.any { h => h.name == "Content-Type" && h.value.starts_with("multipart/form-data; boundary=") }
+        let body = std.text.from_utf8_lossy(p.body)
+        assert body.contains("name=\"request\"") && body.contains("name=\"image-0\"; filename=\"image.png\"")
+        assert p.body.len() > data.len() && !body.contains("data_base64")
+        assert (try with_photo("openrouter", find.clone(), data)) is .Ok(_)
+        assert (try with_photo("cloudflare", find.clone(), data)).err() is .Some(_)
+        // Without an image there is nothing to search.
+        assert (try prepare(find.clone(), Options { provider: "official", images: true }, std.sys.EnvMap.empty())).err() is .Some(_)
+        for (edges, accepted) in [
+            ("\"top\":0.1,\"left\":0.2,\"bottom\":0.5,\"right\":0.6", true), ("\"top\":0.5,\"left\":0.2,\"bottom\":0.5,\"right\":0.6", false)
+            ("\"top\":0.1,\"left\":0.2,\"bottom\":1.5,\"right\":0.6", false), ("\"top\":0.1,\"left\":0.2,\"bottom\":0.5", false)
+        ] {
+            let options = Options { provider: "official", images: true, attachments: [load_image("photo", data.clone())?] }
+            let sent = ask(find.clone(), move options, 200, "{\"answers\":{\"answer\":{\"box\":{$edges}}}}")?
+            assert sent.calls == 1 && (sent.result is .Ok(_)) == accepted
+        }
+    }
+}
+
+test "older and unrelated models do not inherit Jev features" {
+    for (provider, model, images, box) in [
+        ("official", "jev-latest", true, true), ("official", "jev-1.13", true, false), ("openrouter", "typesafe/jev-1.13", true, false)
+        ("openrouter", "cloudflare/clef", false, false), ("openrouter", "someone/new-model", false, false), ("clef", "clef-flash", false, false)
+    ] {
+        let c = lookup(provider)?.capabilities_for(model)
+        assert (c.images != "none") == images && c.box == box
+    }
+    // A closed catalog refuses models it does not list, and a pin is never replaced.
+    let env = std.sys.EnvMap.empty()
+    assert (try Options { provider: "opencode", model: "jev-9" }.resolve(decide.json.object(), env)).err() is .Some(_)
+    let pinned = Options { provider: "official", default_model: "jev-1.13" }.resolve(decide.json.object(), env)?
+    assert pinned.model == "jev-1.13"
+}

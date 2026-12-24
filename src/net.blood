@@ -1,0 +1,40 @@
+/// Network policy layered over Blood's HTTP client, resolver and trust store.
+namespace decide.net
+
+/// One idle connection for each batch job or MCP worker, the most requests in progress at once.
+const MAX_IDLE: u64 = 16
+/// Shorter than the 5 seconds after which common servers close idle connections. A decision sent as
+/// the server closes fails, because it is never sent twice.
+const IDLE_MS: u64 = 4_000
+
+/// Reuses connections between requests to the same origin. Every new connection checks the server's
+/// certificate. Blood repeats only a GET that got no reply on a reused connection, never a POST.
+pub fn transport() -> http.ClientReactorConfig {
+    // Endpoints are validated before use: plain HTTP is accepted for loopback hosts only.
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+        .with_max_idle_per_host(MAX_IDLE).with_idle_pool_timeout_ms(IDLE_MS)
+}
+
+/// Pins `localhost` to the loopback address. Plain HTTP is allowed for that name, so a hosts file
+/// or DNS answer must not send a key to another machine.
+pub layer LocalhostLookup: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if std.text.eq_ignore_ascii_case(host, "localhost") { return ["127.0.0.1"] }
+        http.HostLookup.resolve(host)?
+    }
+}
+
+/// The PEM bundle that replaces the system roots. Only Linux reads `SSL_CERT_FILE`, as OpenSSL and
+/// Go do there; macOS and Windows have a system store to add a private CA to.
+pub fn root_file(env: std.sys.EnvMap) -> str {
+    if std.os.target() is .Linux { env.get("SSL_CERT_FILE") ?? "" } else { "" }
+}
+
+/// Trusts only the certificates in `path`, or the system roots when it is empty. An unreadable file
+/// fails every HTTPS connection instead of falling back.
+pub layer RootFile(path: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if path.is_empty() { return std.sys.TlsRoots.system_roots()? }
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?) }
+    }
+}

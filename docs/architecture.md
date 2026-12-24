@@ -1,6 +1,6 @@
 # Architecture
 
-`src/main.blood` is the entry point: it provides the live system services and turns failures into exit codes. Other modules declare the services they need, so tests run them against in-memory files, captured output and a stubbed HTTP client.
+`src/main.blood` is the entry point: it provides the live system services and turns failures into exit codes. Other modules declare the services they need, so tests run them against in-memory files, captured output and a stubbed HTTP client. `src/net_tests.blood` uses real loopback servers for certificates, connection reuse, redirects, timeouts and cancellation.
 
 | Path | Responsibility |
 | --- | --- |
@@ -8,6 +8,7 @@
 | `src/agent` | Validated MCP input/output schemas, offline capability discovery, model catalogs, embedded skill resource, and shared workflows |
 | `src/decision.blood` | Answer selection, acceptance policy validation, dry runs, and gate metadata |
 | `src/jev` | Provider resolution, native request/image validation, encoding, HTTP, and response validation |
+| `src/net.blood` | Connection reuse, loopback pinning for `localhost`, and the `SSL_CERT_FILE` trust override on Linux |
 | `src/credentials.blood` | Provider-isolated keys, connection settings, and saved default selection |
 | `src/installation` | Client paths, JSONC/TOML merges, managed skill and executable installation |
 | `src/store.blood` | Advisory locks and atomic private writes |
@@ -32,7 +33,7 @@ Single primitives use the question key `answer`. Multi-question calls require ex
 
 ## Provider connections
 
-The private store holds per-provider keys, connection settings, and a default provider in one atomic document. `connect` tests an entered key in memory and commits only after success. Each stored key is read with its verified decision URL from the same snapshot. `connect` rechecks that binding under the write lock before keeping a stored key. Official and DigitalOcean verification use authenticated models GETs; other providers use a small decision POST. OpenRouter's public catalog is not used as proof of key validity. A failed verification doesn't mutate saved settings. Environment credentials aren't copied into the file.
+The private store holds per-provider keys, connection settings, and a default provider in one atomic document. `connect` tests an entered key in memory and commits only after success. Each stored key is read with its verified decision URL from the same snapshot. `connect` rechecks that binding under the write lock before keeping a stored key. Official and DigitalOcean verification use authenticated models GETs; other providers use a small decision POST. OpenRouter's public catalog is not used as proof of key validity. A failed verification doesn't mutate saved settings. Environment credentials aren't copied into the file. On Unix, a stored key is refused when group or other users have any access to the file; environment keys and entering a new key still work.
 
 Selection is explicit flag, process environment, saved default, then official. Endpoint and model overrides preserve request model precedence. CLI and MCP read the same connection settings. The store lives under `decide`, not another CLI's config directory, and there is no implicit credential migration.
 
@@ -50,7 +51,11 @@ Batch reads JSONL states independently of its output writer. Up to `jobs` worker
 
 - Keys remain outside agent configuration and tool arguments.
 - MCP cannot change provider, endpoint, or experimental permissions.
-- HTTPS is required except on loopback; redirects and automatic retries are disabled.
+- HTTPS is required except on loopback; redirects and automatic retries are disabled. `localhost` resolves to `127.0.0.1` without DNS or the hosts file, because plain HTTP is allowed for it.
+- Batches and MCP servers reuse connections to the same origin. Each new connection checks the server's certificate, and one opened for a host name is never used for another. Idle connections close after 4 seconds, before common servers drop them. If a server closes one just as a decision is sent, that decision fails and is not sent again. Only a catalog GET that got no reply on a reused connection is repeated, once.
+- Certificate failures have their own messages, separate from outages. The key is sent only after the server's certificate is accepted.
+- Keys are not wiped from memory after use. Blood's HTTP client keeps its own copies, which Decide cannot clear.
+- Certificate revocation, post-quantum key exchange, and an audit of the TLS code depend on Blood. A weekly workflow runs `scripts/check-upstream.sh`, which fails on Blood security advisories newer than the pinned release or a pin more than 30 days behind.
 - Provider error bodies are not reflected because they can contain private input or credentials.
 - Probability and confidence are distinct. A gate is not permission to perform a downstream action.
 - Build and tests don't install agent configuration, services, or credentials.

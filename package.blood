@@ -12,6 +12,10 @@ Package {
         Dep { name: "image", source: .Blood }
         Dep { name: "toml", source: .Blood }
     ]
+    test_deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

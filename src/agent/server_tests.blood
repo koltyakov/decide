@@ -47,3 +47,107 @@ test "listing tools and reading the skill need no key or network" {
         assert text_in(r, "4").contains("-32601")
     }
 }
+
+const REPLY: str = "{\"answers\":{\"answer\":{\"type\":\"noul\",\"noul\":0.8}},\"usage\":{\"input_tokens\":10}}"
+
+priv struct Used {
+    reply: decide.json.Json
+    text: str
+    failed: bool
+    calls: u64
+    sent: str
+}
+
+/// Calls one tool as a worker would, against a provider that always answers `body`.
+priv fn use_tool(name: str, arguments: str, body: str) -> Used needs { std.sys.Random } fails { std.Malformed, decide.json.DecodeError } {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, body)
+        let client = decide.jev.Client { store: "/none.json", env: std.sys.EnvMap.from([("TYPESAFE_API_KEY", "dummy-key")])?, version: "test" }
+        let server = Server { client: move client, defaults: decide.jev.Options { provider: "official" }, tools: tools() }
+        let tool = server.tools.find_index({ t => t.name == name }) ?? 0
+        let call = Call { key: "1", id: decide.json.uint(1), tool, arguments: decide.json.decode(arguments)?, stateless: false }
+        let result = tool_result(try run_tool(server, call))
+        let sent = ""
+        for r in http.ClientStubCtrl.requests() {
+            if r.body is .Bytes { data } { sent = std.text.from_utf8_lossy(data) }
+        }
+        let failed = result.get("isError") is .Some(_)
+        if result.get("structuredContent") is .Some(value) { assert matches(output_of(server.tools[tool]), value) }
+        Used {
+            text: result.to_text(decide.json.WIRE), reply: result.take("structuredContent") ?? decide.json.Json.Null
+            failed, calls: http.ClientStubCtrl.request_count(), sent: move sent
+        }
+    }
+}
+
+priv fn output_of(t: Tool) -> decide.json.Json { (t.listing.get("outputSchema") ?? decide.json.Json.Null).to_owned() }
+
+test "tool calls cannot change the provider, endpoint or permissions" {
+    provide { std.sys.Random.Live } {
+        for tool in ["models", "capabilities", "noul", "systemone"] {
+            for field in ["provider", "endpoint", "experimentalImages", "longContext", "compression"] {
+                let state = match tool {
+                    "noul" => ",\"state\":\"s\""
+                    "systemone" => ",\"request\":{\"state\":\"s\",\"questions\":{\"answer\":{\"type\":\"noul\"}}}"
+                    _ => ""
+                }
+                let used = use_tool(tool, "{\"$field\":\"untrusted\"$state}", REPLY)?
+                assert used.failed && used.calls == 0
+            }
+        }
+        // Without the extra field the same calls are valid.
+        assert !use_tool("noul", "{\"state\":\"s\"}", REPLY)?.failed
+        assert !use_tool("capabilities", "{}", REPLY)?.failed
+    }
+}
+
+test "rejected arguments are not echoed or sent" {
+    provide { std.sys.Random.Live } {
+        for extra in [
+            "\"dryRun\":\"true\"", "\"model\":null", "\"policy\":{\"atLeast\":\"0.9\"}", "\"policy\":{\"atleast\":0.9}"
+            "\"policy\":{}", "\"policy\":[]", "\"policy\":{\"answer\":\"answer\"}", "\"policy\":[{\"atLeast\":0.1},{}]"
+        ] {
+            let used = use_tool("noul", "{\"state\":\"private-evidence\",$extra}", REPLY)?
+            assert used.failed && used.calls == 0 && !used.text.contains("private-evidence")
+        }
+        assert use_tool("choice", "{\"state\":\"s\",\"criteria\":{}}", REPLY)?.failed
+    }
+}
+
+test "tool decisions keep exact numbers and literal state" {
+    provide { std.sys.Random.Live } {
+        let used = use_tool("noul", "{\"state\":{\"id\":9007199254740993,\"note\":\"@/etc/hosts\"},\"instructions\":{\"task\":\"Q?\"}}", REPLY)?
+        assert !used.failed && used.calls == 1
+        assert used.sent.contains("9007199254740993") && used.sent.contains("\"@/etc/hosts\"") && used.sent.contains("\"task\":\"Q?\"")
+        assert used.text.contains("\"input_tokens\":10")
+        for (tool, arguments, answer) in [
+            ("choice", "\"criteria\":{\"a\":\"A\",\"b\":\"B\"}", "\"choice\":\"a\"")
+            ("score", "\"criteria\":[\"Low\",\"High\"]", "\"score\":0.8")
+        ] {
+            let used = use_tool(tool, "{\"state\":\"s\",\"instructions\":\"Q?\",$arguments}", "{\"answers\":{\"answer\":{$answer}}}")?
+            assert !used.failed && used.sent.contains("\"type\":\"$tool\"") && used.text.contains(answer)
+        }
+    }
+}
+
+test "a rejected gate is a normal tool result" {
+    provide { std.sys.Random.Live } {
+        let used = use_tool("noul", "{\"state\":\"s\",\"policy\":{\"atLeast\":0.9}}", REPLY)?
+        assert !used.failed && used.calls == 1 && used.reply.has("answers")
+        assert used.text.contains("\"passed\":false")
+        let request = "{\"state\":\"s\",\"questions\":{\"risk\":{\"type\":\"noul\"},\"team\":{\"type\":\"choice\",\"criteria\":{\"a\":\"A\",\"b\":\"B\"}}}}"
+        let policies = "[{\"answer\":\"risk\",\"atMost\":0.9},{\"answer\":\"team\",\"is\":[\"a\",\"b\"]}]"
+        let answers = "{\"answers\":{\"risk\":{\"noul\":0.8},\"team\":{\"choice\":\"b\"}}}"
+        let used = use_tool("systemone", "{\"request\":$request,\"policy\":$policies}", answers)?
+        let .Some(meta) = used.reply.get("_decide") else { return assert false }
+        assert meta.get("passed") is .Some(v) && v is .Bool(true)
+        assert meta.get("gates") is .Some(gates) && gates.len() == 2
+    }
+}
+
+test "a tool preview is offline" {
+    provide { std.sys.Random.Live } {
+        let used = use_tool("noul", "{\"state\":\"s\",\"dryRun\":true}", REPLY)?
+        assert !used.failed && used.calls == 0 && used.reply.has("request") && !used.text.contains("dummy-key")
+    }
+}

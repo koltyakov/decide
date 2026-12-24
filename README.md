@@ -152,7 +152,7 @@ make check lint test
 make build
 ```
 
-`make build` produces `bin/decide`; `make install` builds it and runs `bin/decide install-self --refresh-skills`, which copies the binary to the installers' location (`DECIDE_INSTALL_DIR`, `~/.local/bin`, or `%LOCALAPPDATA%\Programs\decide`) and refreshes existing managed skills. On Windows, only the PowerShell installer adds that directory to `PATH`. An existing destination is never executed: identical bytes are reused, and other files are replaced only when they are builds of `decide`, including the earlier Go releases. `make uninstall` runs the platform uninstall script. Tests use in-memory services, never live credentials. `make release-local` builds and verifies a bundle for your platform; `make ci` runs every local check and needs Docker. See `make help` and the [contributor guide](AGENTS.md).
+`make build` produces `bin/decide`; `make install` builds it and runs `bin/decide install-self --refresh-skills`, which copies the binary to the installers' location (`DECIDE_INSTALL_DIR`, `~/.local/bin`, or `%LOCALAPPDATA%\Programs\decide`) and refreshes existing managed skills. On Windows, only the PowerShell installer adds that directory to `PATH`. An existing destination is never executed: identical bytes are reused, and other files are replaced only when they are builds of `decide`, including the earlier Go releases. `make uninstall` runs the platform uninstall script. Tests use in-memory services and loopback servers, never live credentials. `make release-local` builds and verifies a bundle for your platform; `make ci` runs every local check and needs Docker. See `make help` and the [contributor guide](AGENTS.md).
 
 ## Documentation
 
@@ -164,6 +164,10 @@ make build
 ## Limits and trust
 
 Decision calls may be billed. Decide never automatically retries a request, downgrades a model, or switches providers. Endpoint overrides receive credentials, so use only trusted endpoints. HTTPS is required except on loopback, and redirects are disabled. Connections use IPv4 and ignore `HTTP_PROXY` and `HTTPS_PROXY`.
+
+Connections need TLS 1.3 and a certificate that matches the host and chains to a system root. Blood does not check certificate revocation or use post-quantum key exchange, and its TLS is unaudited. On Linux, `SSL_CERT_FILE` names a PEM bundle that replaces the system roots; if it can't be read, HTTPS fails instead of falling back. On macOS and Windows, add a private CA to the system store. `localhost` always means `127.0.0.1`, whatever DNS or the hosts file says.
+
+Saved keys are plain text in one file. On Linux and macOS it is created for its owner only, and a saved key is refused if other users can access the file: fix that with `chmod 600` and replace the key if others may have read it. On Windows the file relies on your profile folder's permissions. Provider environment keys are not tied to an endpoint, so they go to whatever endpoint you configure.
 
 Images and Box are experimental and need explicit opt-in on a supporting provider. A Box has no not-found result; pair it with a presence question. Decide never acts on coordinates or treats a model answer as authorization for a downstream action.
 

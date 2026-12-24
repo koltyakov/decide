@@ -25,6 +25,7 @@ Read the relevant implementation before changing a documented contract. Distingu
 | `src/agent` | MCP schemas and transport, using the shared workflow implementation |
 | `src/decision.blood` | Answer selection, acceptance policies, preflight, and gate metadata |
 | `src/jev` | Native request/image validation, provider adapters, encoding, HTTP, and response validation |
+| `src/net.blood` | Connection reuse, `localhost` pinning and the Linux `SSL_CERT_FILE` override |
 | `src/credentials.blood` | Provider-isolated keys, connection settings, and default selection |
 | `src/installation` | Client configuration merges and managed MCP/skill installation |
 | `src/store.blood` | Locking and atomic private writes |
@@ -35,7 +36,7 @@ Read the relevant implementation before changing a documented contract. Distingu
 
 ## Implementation principles
 
-- Keep the core in Blood, at the version pinned in `package.blood`. When changing the pin, also update `scripts/install-blood.sh`, `TOOLCHAIN` in `src/cli/run.blood`, and `package.lock`. Support Linux, macOS, and Windows without C code of our own. Keep platform-specific behavior isolated; don't assume a Unix shell on Windows.
+- Keep the core in Blood, at the version pinned in `package.blood`. When changing the pin, also update `scripts/install-blood.sh`, `TOOLCHAIN` in `src/cli/run.blood`, and `package.lock`. `scripts/check-upstream.sh` reports newer releases and advisories, and CI runs it weekly. Support Linux, macOS, and Windows without C code of our own. Keep platform-specific behavior isolated; don't assume a Unix shell on Windows.
 - Keep `decide` self-contained. Control is a reference for infrastructure and agent integration patterns, not a runtime dependency. The Python reference under `tmp/jev-cli` is not the implementation or a dependency.
 - Blood's TLS and cryptography are unaudited. Keep the README warning until that changes, and don't describe a build as safe for valuable keys.
 - Preserve Jev's vocabulary: `noul`, `choice`, `score`, `box`, `systemone`, `state`, `instructions`, `criteria`, `questions`, and `assets`. Don't introduce a renamed question language or universal answer schema.
@@ -65,7 +66,7 @@ Read the relevant implementation before changing a documented contract. Distingu
 
 ## Verification
 
-Tests are not required for every change. Run relevant tests when requested or when the change warrants them. Prefer behavioral tests in a sibling `*_tests.blood` file, with in-memory layers such as `std.sys.MemFs`, `std.sys.Stdio.Capture`, and `http.Client.Stub`. Cover invalid input, malformed responses, cancellation, and failure behavior, not just successful requests. Tests must not require live credentials or paid calls.
+Tests are not required for every change. Run relevant tests when requested or when the change warrants them. Prefer behavioral tests in a sibling `*_tests.blood` file, with in-memory layers such as `std.sys.MemFs`, `std.sys.Stdio.Capture`, and `http.Client.Stub`. Use loopback servers, as `src/net_tests.blood` does, only for behavior a stub cannot show. Cover invalid input, malformed responses, cancellation, and failure behavior, not just successful requests. Tests must not require live credentials or paid calls.
 
 Blood 0.0.22 has no formatter, so match the surrounding style. Linting is mandatory. After the final edits, run and verify:
 

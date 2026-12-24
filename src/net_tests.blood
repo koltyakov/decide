@@ -1,0 +1,358 @@
+/// Requests over real loopback sockets, for behavior the stubbed client cannot show.
+namespace decide.net
+
+const ANSWER: str = "{\"answers\":{\"answer\":{\"type\":\"noul\",\"noul\":0.8}}}"
+const WAIT_MS: u64 = 5_000
+
+priv layer Live = { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks }
+
+/// What the test server does once a request has arrived.
+@derive(Copy)
+priv enum Behavior {
+    /// Replies and closes the connection.
+    Answer
+    /// Replies and waits for another request.
+    Keep
+    /// Replies once, then closes the connection after reading the next request.
+    Drop
+    Redirect
+    Stall
+}
+
+priv struct Seen {
+    connections: u64 = 0
+    /// Requests that arrived complete with the key.
+    keys: u64 = 0
+}
+
+priv fn cert_key(tag: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0; 32]
+    k[0] = 1
+    k[31] = tag
+    k
+}
+
+priv fn serial(tag: u8) -> [u8; 16] {
+    let s: [u8; 16] = [0; 16]
+    s[0] = 1
+    s[15] = tag
+    s
+}
+
+priv fn years(from: i64, to: i64) -> tls.CertValidity {
+    let year = 31_557_600_000_000_000i64
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: (from - 1970) * year }
+        not_after: std.time.Timestamp { ns: (to - 1970) * year }
+    }
+}
+
+/// Clients trust authority 1. Authority 2 has its own name; 3 poses as authority 1 with another key.
+priv fn authority(tag: u8) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: if tag == 2 { "another root" } else { "decide test root" }, key: cert_key(tag), serial: serial(tag), validity: years(2000, 2200)
+    })?
+}
+
+/// The certificate a test server presents: `host` is the name in it and `issuer` its authority.
+priv struct Identity {
+    host: str
+    from: i64 = 2000
+    to: i64 = 2200
+    issuer: u8 = 1
+}
+
+priv fn tls_server(id: Identity) -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+    let root = authority(id.issuer)?
+    let leaf = tls.cert_leaf_p256(id.host, years(id.from, id.to), root.view_of(), cert_key(id.issuer), cert_key(100), serial(100))?
+    let chain = tls.cert_pem(leaf.view_of())
+    chain.push_bytes(tls.cert_pem(root.view_of()).view_of())
+    let identity = tls.ServerIdentity.from_pem(chain.view_of(), tls.p256_pkcs8_pem(cert_key(100))?.view_of(), [id.host.clone()])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], alpn: ["http/1.1"] })?
+}
+
+priv fn unblocked(move fd: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => fd
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+        }
+    }
+}
+
+/// Accepts connections until `stop` closes, serving one at a time. A failed handshake counts as a
+/// connection only.
+priv fn serve(listener: std.os.Fd, identity: Option<Identity>, behavior: Behavior, elsewhere: u16, stop: std.sync.Channel<u64>) -> Seen needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let seen = Seen {}
+    let server: Option<tls.TlsServer> = match identity {
+        .Some(id) => try tls_server(id)
+        .None => .None
+    }
+    defer close_server(move server)
+    while !stop.is_closed() {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        match move got {
+            .Ok(fd) => {
+                seen.connections += 1
+                seen.keys += converse(move fd, server, behavior, elsewhere, stop) ?? 0
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    seen
+}
+
+/// Serves one connection and returns how many requests arrived on it with the key.
+priv fn converse(move fd: std.os.Fd, server: Option<tls.TlsServer>, behavior: Behavior, elsewhere: u16, stop: std.sync.Channel<u64>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+    let deadline = std.sys.Clock.now() + WAIT_MS * 1_000_000
+    let ready = unblocked(move fd)?
+    let socket = match server {
+        .Some(s) => http.Socket.handshake(tls.io.Handshake.server_manual(s, move ready, cert_key(9)), deadline)?
+        .None => http.Socket.from_fd(move ready)?
+    }
+    defer socket.close_before(deadline)
+    let keys: u64 = 0
+    let requests: u64 = 0
+    loop {
+        // Nothing more arrives once the client has closed the connection.
+        let .Some(has_key) = receive(mut socket, deadline) ?? Option<bool>.None else { break }
+        requests += 1
+        if has_key { keys += 1 }
+        let reply = match behavior {
+            .Answer => "HTTP/1.1 200 OK\r\nContent-Length: ${ANSWER.len()}\r\nConnection: close\r\n\r\n$ANSWER"
+            .Keep | .Drop => "HTTP/1.1 200 OK\r\nContent-Length: ${ANSWER.len()}\r\n\r\n$ANSWER"
+            .Redirect => "HTTP/1.1 307 Moved\r\nLocation: http://127.0.0.1:$elsewhere/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .Stall => {
+                // Tells a waiting test that the request arrived.
+                let _ = stop.try_send(1)
+                while !stop.is_closed() { std.sys.Clock.sleep(std.time.millis(1)) }
+                break
+            }
+        }
+        if behavior is .Drop && requests > 1 { break }
+        socket.write_all(std.bytes.of_str(reply).view_of(), deadline) ?? ()
+        socket.flush(deadline) ?? ()
+        if behavior is .Answer || behavior is .Redirect { break }
+    }
+    keys
+}
+
+/// Reads one request and returns whether it carried the key, or `None` once the client has closed.
+priv fn receive(mut socket: http.Socket, deadline: u64) -> Option<bool> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let has_key = false
+    let length: u64 = 0
+    let started = false
+    loop {
+        let .Some(line) = socket.read_line_str(8192, deadline)? else { return .None }
+        if line.is_empty() { break }
+        started = true
+        if line == "Authorization: Bearer dummy-key" { has_key = true }
+        if line.starts_with("Content-Length: ") { length = std.text.parse_u64(line[16..]) ?? 0 }
+    }
+    if !started { return .None }
+    let body = std.bytes.Bytes.new()
+    while body.len() < length && socket.read(mut body, length - body.len(), deadline)? > 0 {}
+    .Some(has_key)
+}
+
+/// Sends one decision with a dummy key. Only `localhost` and address literals resolve here.
+priv fn ask(endpoint: str, timeout_ms: u64) -> (u8, str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed } {
+    let outcomes = ask_all([endpoint.clone()], timeout_ms)?
+    (outcomes[0].0, outcomes[0].1.clone())
+}
+
+/// Sends one decision to each endpoint in turn, as one process with the production transport would.
+priv fn ask_all(endpoints: [str], timeout_ms: u64) -> Vec<(u8, str)> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed } {
+    let env = std.sys.EnvMap.from([("TYPESAFE_API_KEY", "dummy-key")])?
+    let outcomes: Vec<(u8, str)> = []
+    provide { std.sys.MemFs, http.LiteralLookup, LocalhostLookup, http.Client.Reactor(transport()) } {
+        let client = decide.jev.Client { store: "/none.json", env: env, version: "test", timeout_ms: timeout_ms }
+        for endpoint in endpoints {
+            let request = decide.jev.question("noul", decide.json.text("s"), decide.json.text("Q?"))
+            outcomes.push(match move try client.evaluate(move request, decide.jev.Options { provider: "official", endpoint: endpoint.clone() }) {
+                .Ok(_) => (0u8, "")
+                .Err(e) => (e.code, e.message)
+            })
+        }
+    }
+    outcomes
+}
+
+priv fn listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = unblocked(std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?)?
+    let port = std.sys.Net.local_port(fd) ?? 0
+    (move fd, port)
+}
+
+priv fn close_server(move s: Option<tls.TlsServer>) {
+    if move s is .Some(server) { server.close() }
+}
+
+/// Runs one request against a server and returns the outcome with what the server saw.
+priv fn exchange(identity: Option<Identity>, behavior: Behavior, elsewhere: u16, timeout_ms: u64) -> (u8, str, Seen) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, tls.CertWriteError } {
+    let (outcomes, seen) = converse_with(identity, behavior, elsewhere, ["localhost"], timeout_ms)?
+    (outcomes[0].0, outcomes[0].1.clone(), move seen)
+}
+
+/// Sends one request per name in `hosts` to the same server, over one transport.
+priv fn converse_with(identity: Option<Identity>, behavior: Behavior, elsewhere: u16, hosts: [str], timeout_ms: u64) -> (Vec<(u8, str)>, Seen) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, tls.CertWriteError } {
+    let (listener, port) = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let stop: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer stop.release()
+    let scheme = if identity is .Some(_) { "https" } else { "http" }
+    let endpoints = ["$scheme://$host:$port/v1/systemone" for host in hosts]
+    let outcomes: Vec<(u8, str)> = []
+    let seen = Seen {}
+    let roots: Vec<Vec<u8>> = [authority(1)?]
+    provide { std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.Test.set_der(roots)
+        scope {
+            // Two, so that a connection kept open does not block the next one.
+            let first = fork { serve(listener, identity, behavior, elsewhere, stop) }
+            let second = fork { serve(listener, identity, behavior, elsewhere, stop) }
+            outcomes = ask_all(endpoints, timeout_ms) ?? [(99u8, "bad setup") for _ in hosts]
+            stop.close()
+            let (a, b) = (first.join_ok(), second.join_ok())
+            seen = Seen { connections: a.connections + b.connections, keys: a.keys + b.keys }
+        }
+    }
+    (move outcomes, move seen)
+}
+
+test "a key is sent only to a server with a valid certificate" {
+    provide { Live } {
+        let (code, message, seen) = exchange(.Some(Identity { host: "localhost" }), .Answer, 0, WAIT_MS)?
+        assert message == "" && code == 0 && seen.keys == 1
+        for (id, problem) in [
+            (Identity { host: "localhost", issuer: 2 }, "trusted authority")
+            (Identity { host: "localhost", issuer: 3 }, "is invalid")
+            (Identity { host: "other.example" }, "does not match")
+            (Identity { host: "localhost", to: 2001 }, "expired")
+        ] {
+            let (code, message, seen) = exchange(.Some(id.clone()), .Answer, 0, WAIT_MS)?
+            assert message.contains(problem) && code == decide.fault.REMOTE
+            assert seen.connections == 1 && seen.keys == 0
+        }
+    }
+}
+
+/// Whether anything connected to a listener that was never served.
+priv fn was_reached(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    match move try std.sys.Net.accept_nonblocking(listener) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+test "a redirect is reported, not followed" {
+    provide { Live } {
+        let (target, port) = listen()?
+        defer std.sys.Net.close_quiet(move target)
+        let (code, message, seen) = exchange(.None, .Redirect, port, WAIT_MS)?
+        assert message.contains("307") && code == decide.fault.FAILURE
+        assert seen.connections == 1 && seen.keys == 1
+        assert !was_reached(target)
+    }
+}
+
+test "a timed out request is sent once" {
+    provide { Live } {
+        let (code, message, seen) = exchange(.None, .Stall, 0, 200)?
+        assert message.contains("timed out") && code == decide.fault.REMOTE
+        assert seen.connections == 1 && seen.keys == 1
+    }
+}
+
+test "cancelling a request in progress stops it without a retry" {
+    provide { Live, std.sys.TlsRoots.Empty } {
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        defer stop.release()
+        let started = std.sys.Clock.now()
+        let outcome: (u8, str) = (0, "")
+        let seen = Seen {}
+        scope {
+            let running = fork { serve(listener, .None, .Stall, 0, stop) }
+            scope {
+                let mine = std.tasks.scope_token()
+                let canceller = fork {
+                    let _ = stop.recv_timeout(WAIT_MS * 1_000_000)
+                    mine.cancel()
+                }
+                outcome = ask("http://localhost:$port/", 60_000) ?? (99u8, "bad setup")
+                canceller.join_ok()
+            }
+            stop.close()
+            seen = running.join_ok()
+        }
+        assert outcome.1.contains("cancelled") && outcome.0 == decide.fault.REMOTE
+        assert std.sys.Clock.now() - started < 10_000_000_000
+        assert seen.connections == 1 && seen.keys == 1
+    }
+}
+
+test "requests to one server share a connection" {
+    provide { Live } {
+        for identity in [Option<Identity>.None, .Some(Identity { host: "localhost" })] {
+            let (outcomes, seen) = converse_with(identity, .Keep, 0, ["localhost", "localhost", "localhost"], WAIT_MS)?
+            for (code, message) in outcomes { assert message == "" && code == 0 }
+            assert seen.connections == 1 && seen.keys == 3
+        }
+    }
+}
+
+test "a connection the server closes is replaced for the next request" {
+    provide { Live } {
+        let (outcomes, seen) = converse_with(.None, .Answer, 0, ["localhost", "localhost"], WAIT_MS)?
+        for (code, message) in outcomes { assert message == "" && code == 0 }
+        assert seen.connections == 2 && seen.keys == 2
+    }
+}
+
+test "a decision lost on a reused connection is not sent again" {
+    provide { Live } {
+        for identity in [Option<Identity>.None, .Some(Identity { host: "localhost" })] {
+            let (outcomes, seen) = converse_with(identity, .Drop, 0, ["localhost", "localhost"], WAIT_MS)?
+            assert outcomes[0].0 == 0
+            assert outcomes[1].0 == decide.fault.REMOTE
+            // Both requests reached the first connection, and no second one was opened to repeat the lost one.
+            assert seen.connections == 1 && seen.keys == 2
+        }
+    }
+}
+
+test "an open connection does not vouch for another host name" {
+    provide { Live } {
+        let (outcomes, seen) = converse_with(.Some(Identity { host: "localhost" }), .Keep, 0, ["localhost", "127.0.0.1", "localhost"], WAIT_MS)?
+        assert outcomes[0].0 == 0 && outcomes[2].0 == 0
+        assert outcomes[1].0 == decide.fault.REMOTE && outcomes[1].1.contains("does not match")
+        assert seen.connections == 2 && seen.keys == 2
+    }
+}
+
+test "localhost never leaves the machine" {
+    provide { http.LiteralLookup, LocalhostLookup } {
+        assert http.HostLookup.resolve("localhost")? == ["127.0.0.1"]
+        assert http.HostLookup.resolve("LocalHost")? == ["127.0.0.1"]
+        assert http.HostLookup.resolve("192.0.2.1")? == ["192.0.2.1"]
+        assert (try http.HostLookup.resolve("api.example")).err() is .Some(_)
+    }
+}
+
+test "a CA file replaces the system roots and never falls back" {
+    provide { std.sys.MemFs, std.sys.TlsRoots.Empty } {
+        std.sys.Fs.write("/ca.pem", b"pem".to_vec())?
+        provide { RootFile("/ca.pem") } {
+            assert std.sys.TlsRoots.system_roots()? == std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(b"pem".to_vec()) }
+        }
+        provide { RootFile("/missing.pem") } { assert (try std.sys.TlsRoots.system_roots()).err() is .Some(_) }
+    }
+    let env = std.sys.EnvMap.from([("SSL_CERT_FILE", "/ca.pem")])?
+    assert root_file(env) == if std.os.target() is .Linux { "/ca.pem" } else { "" }
+}

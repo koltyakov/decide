@@ -4,6 +4,8 @@ namespace decide.store
 const LOCK_WAIT_NS: u64 = 5_000_000_000
 const PRIVATE_DIR: u32 = 0x1c0
 const PRIVATE_FILE: u32 = 0x180
+/// The group and other permission bits.
+const SHARED: u16 = 0x3f
 
 pub fn parent(path: str) -> str {
     let dir = std.path.parent(path) ?? "."
@@ -93,6 +95,16 @@ pub fn remove_quiet(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ??
 /// weakens crash durability and is not reported.
 pub fn sync_dir(dir: str) needs { std.sys.Fs } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? ()
+}
+
+/// Whether only the owner can read or change the file. Windows has no Unix modes, so access there
+/// follows the directory's permissions and is not checked.
+pub fn is_private(path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return true }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.mode & SHARED == 0
+        .Err(_) => false
+    }
 }
 
 /// The file's bytes, or `None` when it does not exist.

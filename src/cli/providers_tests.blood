@@ -1,0 +1,161 @@
+/// Commands run in sequence against one in-memory store, as a user would run them.
+namespace decide.cli
+
+const FIRST: str = "https://api.example/first/systemone"
+const SECOND: str = "https://api.example/second/systemone"
+const REFUSING: str = "https://api.example/refusing/systemone"
+const YES: str = "{\"answers\":{\"answer\":{\"type\":\"noul\",\"noul\":0.7}}}"
+const ACCOUNT: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv layer Desk = {
+    std.sys.Clock.Live, std.sys.Random.Live, std.sys.Tty.Live, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Poll.Test,
+    std.sys.Process.Test, std.sys.Stdio.Capture,
+}
+
+/// Runs one command with these extra variables, and returns its exit code and all visible text.
+priv fn step(argv: [str], input: str, vars: [(str, str)]) -> (u8, str) needs { World, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let env = std.sys.EnvMap.from([("DECIDE_CREDENTIALS_FILE", "/store.json"), ("CLOUDFLARE_ACCOUNT_ID", ACCOUNT)])?
+    for (name, value) in vars { env = (move env).set(name, value)? }
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.feed_text(input)
+    let (code, message) = match move try run(argv, env, "test") {
+        .Ok(_) => (0u8, "")
+        .Err(e) => (e.code, e.message.clone())
+    }
+    (code, "${std.sys.Stdio.Capture.stdout_text()?}$message")
+}
+
+/// The key of the latest request, or empty text when none was sent since the last call.
+priv fn last_key() -> str needs { http.ClientStubCtrl } {
+    let key = ""
+    for r in http.ClientStubCtrl.requests() { key = r.headers.get("Authorization") ?? "" }
+    http.ClientStubCtrl.clear_requests()
+    key
+}
+
+priv fn stub_routes() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Post, .Url { url: FIRST }, 200, YES)
+    http.ClientStubCtrl.on(.Post, .Url { url: SECOND }, 200, YES)
+    http.ClientStubCtrl.on(.Post, .Url { url: REFUSING }, 401, "refused")
+}
+
+test "a saved key moves to another endpoint only when it is replaced" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_routes()
+        let (code, shown) = step(["providers", "connect", "custom", "--key-stdin", "--endpoint", FIRST], "first-key\n", [])?
+        assert code == 0 && shown.contains("\"verified\":true") && !shown.contains("first-key")
+        assert last_key() == "Bearer first-key"
+        let (code, _) = step(["providers", "connect", "custom"], "", [])?
+        assert code == 0 && last_key() == "Bearer first-key"
+        let saved = std.sys.Fs.read_text("/store.json")?
+
+        // Another endpoint needs an explicit new key, even when an environment key would work.
+        for key in ["", "second-key"] {
+            let (code, shown) = step(["providers", "connect", "custom", "--endpoint", SECOND], "", [("DECIDE_API_KEY", key.clone())])?
+            assert code == decide.fault.AUTH && shown.contains("--key-stdin")
+        }
+        let moved = [("DECIDE_ENDPOINT", SECOND)]
+        for argv in [["providers", "test", "custom"].to_vec(), ["models"].to_vec(), ["noul", "--instructions", "Q?", "--state", "s"].to_vec()] {
+            assert step(argv, "", moved)?.0 == decide.fault.AUTH
+        }
+        let (code, shown) = step(["providers", "status"], "", moved)?
+        assert code == 0 && shown.contains("\"ready\":false") && !shown.contains("first-key")
+        assert last_key() == ""
+
+        // A key that fails verification changes nothing.
+        let (code, shown) = step(["providers", "connect", "custom", "--key-stdin", "--endpoint", REFUSING], "bad-key\n", [])?
+        assert code == decide.fault.AUTH && !shown.contains("bad-key")
+        assert last_key() == "Bearer bad-key"
+        assert std.sys.Fs.read_text("/store.json")? == saved
+
+        assert step(["providers", "connect", "custom", "--key-stdin", "--endpoint", SECOND], "second-key\n", [])?.0 == 0
+        assert last_key() == "Bearer second-key"
+        assert step(["noul", "--instructions", "Q?", "--state", "s"], "", [])?.0 == 0
+        assert last_key() == "Bearer second-key"
+        assert step(["providers", "test", "--endpoint", FIRST], "", [])?.0 == decide.fault.AUTH
+        assert last_key() == ""
+    }
+}
+
+test "an environment key verifies a connection but is not saved" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_routes()
+        let (code, shown) = step(["providers", "connect", "custom", "--endpoint", FIRST], "", [("DECIDE_API_KEY", "env-key")])?
+        assert code == 0 && shown.contains("\"keySource\":\"environment\"")
+        assert last_key() == "Bearer env-key"
+        assert !std.sys.Fs.read_text("/store.json")?.contains("env-key")
+        assert step(["providers", "test"], "", [])?.0 == decide.fault.AUTH
+    }
+}
+
+test "invalid endpoints are neither printed nor saved" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for endpoint in [
+            "https://private-value:pass@example.org/systemone", "https://example.org/systemone?key=private-value"
+            "https://example.org/systemone#private-value", "http://private-value.example.org/systemone"
+        ] {
+            let vars = [("DECIDE_ENDPOINT", endpoint.clone())]
+            let (code, shown) = step(["providers", "status", "custom"], "", vars)?
+            assert code == 0 && shown.contains("configurationError") && !shown.contains("private-value")
+            let (code, shown) = step(["providers", "connect", "custom", "--key-stdin"], "dummy-key\n", vars)?
+            assert code == decide.fault.USAGE && !shown.contains("private-value")
+        }
+        assert last_key() == "" && !std.sys.Fs.exists("/store.json")?
+    }
+}
+
+test "a blank provider never selects the default" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_routes()
+        assert step(["providers", "connect", "custom", "--key-stdin", "--endpoint", FIRST], "key\n", [])?.0 == 0
+        let _ = last_key()
+        let saved = std.sys.Fs.read_text("/store.json")?
+        for argv in [
+            ["providers", "status", " "].to_vec(), ["providers", "test", ""].to_vec(), ["providers", "disconnect", " \t"].to_vec()
+            ["providers", "disconnect", "--provider", ""].to_vec()
+            ["--provider", " ", "noul", "--instructions", "Q?", "--state", "s"].to_vec()
+        ] { assert step(argv, "", [])?.0 == decide.fault.USAGE }
+        assert last_key() == "" && std.sys.Fs.read_text("/store.json")? == saved
+        assert step(["providers", "disconnect"], "", [])?.0 == 0
+        assert !std.sys.Fs.read_text("/store.json")?.contains("\"custom\"")
+    }
+}
+
+priv fn preview(argv: [str], vars: [(str, str)]) -> decide.json.Json needs { World, std.sys.Stdio.CaptureControl } fails { std.Malformed, decide.json.DecodeError } {
+    let full = argv.to_vec()
+    for a in ["--dry-run", "--instructions", "Q?", "--state", "s"] { full.push(a.clone()) }
+    decide.json.decode(step(full, "", vars)?.1)?
+}
+
+test "flags override the environment, then saved settings, then defaults" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_routes()
+        assert preview(["noul"], [])?.is_str("provider", "official")
+        let connect = ["providers", "connect", "custom", "--key-stdin", "--endpoint", FIRST, "--model", "pinned-1"]
+        assert step(connect, "key\n", [])?.0 == 0
+        let saved = preview(["noul"], [])?
+        assert saved.is_str("provider", "custom") && saved.is_str("endpoint", FIRST) && saved.is_str("model", "pinned-1")
+        let vars = [("DECIDE_ENDPOINT", SECOND), ("DECIDE_MODEL", "from-env")]
+        let env = preview(["noul"], vars)?
+        assert env.is_str("endpoint", SECOND) && env.is_str("model", "from-env")
+        let flags = preview(["noul", "--endpoint", REFUSING, "--model", "from-flag"], vars)?
+        assert flags.is_str("endpoint", REFUSING) && flags.is_str("model", "from-flag")
+        assert preview(["noul"], [("DECIDE_PROVIDER", "ngrok")])?.is_str("provider", "ngrok")
+    }
+}
+
+test "listing providers is offline and keeps Jev and Clef apart" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (code, shown) = step(["providers", "list"], "", [("CLOUDFLARE_API_TOKEN", "private-token")])?
+        assert code == 0 && !shown.contains("private-token") && last_key() == ""
+        let listed = decide.json.decode(shown)?
+        let .Some(.List(rows)) = listed.get("providers") else { return assert false }
+        assert rows.len() == 12
+        for row in rows {
+            let name = (row.str_at("provider") ?? "").to_owned()
+            let cloudflare = name == "cloudflare" || name == "clef"
+            assert (row.get("ready") is .Some(v) && v is .Bool(true)) == cloudflare
+            assert row.is_str("family", if name == "custom" { "custom" } else if name == "clef" { "clef" } else { "jev" })
+        }
+    }
+}

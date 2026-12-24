@@ -44,3 +44,56 @@ test "every client has a skill path, and legacy Windsurf has no project config" 
     assert locations("windsurf", "/home/me", "/work", env)?.mcp == ""
     assert (try locations("nope", "/home/me", "", env)).err() is .Some(_)
 }
+
+priv layer Desk = {
+    std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Stdio.Null
+}
+
+priv fn register(client: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { decide.fault.Error } {
+    let env = std.sys.EnvMap.empty()
+    install_mcp(locations(client, "/home/me", "", env)?, client, "", "/bin/decide", ["mcp"], env)?
+}
+
+test "registering the server keeps the rest of a client's configuration" {
+    // The expected paths are Unix ones.
+    if std.os.target() is .Windows { return }
+    provide { Desk } {
+        let original = "{\n  // keep comment\n  \"model\": \"test/model\",\n  \"mcp\": {\"servers\": {\"other\": {\"command\": [\"other\"]}}},\n}\n"
+        let jsonc = "/home/me/.config/opencode/opencode.jsonc"
+        std.sys.Fs.make_dir_all("/home/me/.config/opencode")?
+        std.sys.Fs.write(jsonc, std.bytes.of_str(original).view_of().to_vec())?
+        assert register("opencode")? == jsonc
+        let edited = std.sys.Fs.read_text(jsonc)?
+        for kept in ["// keep comment", "test/model", "\"other\"", "/bin/decide"] { assert edited.contains(kept) }
+        assert std.sys.Fs.read_text("$jsonc.decide-backup")? == original
+        // Registering again changes nothing, and the backup stays the first original.
+        assert register("opencode")? == jsonc
+        assert std.sys.Fs.read_text(jsonc)? == edited
+        assert std.sys.Fs.read_text("$jsonc.decide-backup")? == original
+
+        let toml = "/home/me/.codex/config.toml"
+        std.sys.Fs.make_dir_all("/home/me/.codex")?
+        std.sys.Fs.write(toml, b"# keep comment\nmodel = \"m\"\n\n[mcp_servers.other]\ncommand = \"other\"\n".to_vec())?
+        assert register("codex")? == toml
+        let edited = std.sys.Fs.read_text(toml)?
+        for kept in ["# keep comment", "model = \"m\"", "[mcp_servers.other]", "/bin/decide"] { assert edited.contains(kept) }
+    }
+}
+
+test "malformed configuration is refused unchanged" {
+    if std.os.target() is .Windows { return }
+    provide { Desk } {
+        std.sys.Fs.make_dir_all("/home/me/.agents")?
+        std.sys.Fs.make_dir_all("/home/me/.codex")?
+        for (client, path, content) in [
+            ("agents", "/home/me/.agents/mcp.json", "[]"), ("agents", "/home/me/.agents/mcp.json", "{\"mcpServers\":null}")
+            ("agents", "/home/me/.agents/mcp.json", "{\"mcpServers\":[]}"), ("agents", "/home/me/.agents/mcp.json", "broken private-value")
+            ("codex", "/home/me/.codex/config.toml", "model = private-value")
+        ] {
+            std.sys.Fs.write(path, std.bytes.of_str(content).view_of().to_vec())?
+            assert (try register(client)).err() is .Some(e) && !e.message.contains("private-value")
+            assert std.sys.Fs.read_text(path)? == content
+            assert !std.sys.Fs.exists("$path.decide-backup")?
+        }
+    }
+}

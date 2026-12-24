@@ -166,10 +166,23 @@ priv fn transport_fault(e: http.ClientError) -> decide.fault.Error {
         .Request { kind, .. } => match kind {
             .Cancelled | .Timeout { .. } => decide.fault.remote("API request cancelled or timed out; not retried")
             .InvalidUrl { .. } => decide.fault.usage("invalid API request")
+            .Tls { kind, .. } => decide.fault.remote("${tls_problem(kind)}; not retried")
             .BodyRead { .. } => decide.fault.remote("API response unreadable or exceeds 32 MiB")
             _ => decide.fault.remote("API connection failed; not retried")
         }
         .Response { .. } => decide.fault.remote("API response unreadable or exceeds 32 MiB")
+    }
+}
+
+/// Separates a server that failed identity checks, which may be an interception, from an outage.
+priv fn tls_problem(kind: http.TlsErrorKind) -> str {
+    match kind {
+        .UnknownCa => "API certificate is not from a trusted authority"
+        .HostnameMismatch => "API certificate does not match the endpoint host"
+        .Expired => "API certificate is expired or not yet valid"
+        .BadCert => "API certificate is invalid"
+        .Handshake => "TLS setup failed; the API must support TLS 1.3 and trusted root certificates must be readable"
+        .Disabled | .Protocol | .Closed => "API TLS connection ended unexpectedly"
     }
 }
 

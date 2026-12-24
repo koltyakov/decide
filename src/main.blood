@@ -36,28 +36,31 @@ priv fn execute(argv: [str], env: std.sys.EnvMap) -> u8 needs { decide.cli.World
 }
 
 pub fn main() -> u8 {
-    provide {
-        std.sys.Host
-        std.tasks.PoolTasks
-        http.DnsLookup
-        // Endpoints are validated before use: plain HTTP is accepted for loopback hosts only.
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
-    } {
-        let argv: Vec<str> = []
-        while std.sys.Env.arg(argv.len()) is .Some(a) { argv.push(a) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let env = std.sys.Env.snapshot()
-        let code: u8 = 0
-        let watcher = std.sys.Signals.open([.Int]) catch { std.sys.IoError { .. } => return execute(argv, env) }
-        let fd: i32 = -1
-        if std.sys.Signals.poll_fd(watcher) is .Some(b) { fd = b.raw_fd() }
-        scope {
-            let stop = std.tasks.scope_token()
-            let interrupts = fork { watch_interrupt(fd, stop) }
-            code = execute(argv, env)
-            stop.cancel()
-            interrupts.join_ok()
-        }
-        std.sys.Signals.close(move watcher) ?? ()
-        code
+        provide {
+            http.DnsLookup
+            decide.net.LocalhostLookup
+            decide.net.RootFile(decide.net.root_file(env))
+            http.Client.Reactor(decide.net.transport())
+        } { start(env) }
     }
+}
+
+priv fn start(env: std.sys.EnvMap) -> u8 needs { decide.cli.World, std.sys.Env, std.sys.Signals } {
+    let argv: Vec<str> = []
+    while std.sys.Env.arg(argv.len()) is .Some(a) { argv.push(a) }
+    let code: u8 = 0
+    let watcher = std.sys.Signals.open([.Int]) catch { std.sys.IoError { .. } => return execute(argv, env) }
+    let fd: i32 = -1
+    if std.sys.Signals.poll_fd(watcher) is .Some(b) { fd = b.raw_fd() }
+    scope {
+        let stop = std.tasks.scope_token()
+        let interrupts = fork { watch_interrupt(fd, stop) }
+        code = execute(argv, env)
+        stop.cancel()
+        interrupts.join_ok()
+    }
+    std.sys.Signals.close(move watcher) ?? ()
+    code
 }
