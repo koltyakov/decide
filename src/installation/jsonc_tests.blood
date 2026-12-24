@@ -1,0 +1,23 @@
+namespace decide.installation
+
+priv fn edit(text: str, keys: [str]) -> str fails { decide.fault.Error, std.Malformed } {
+    std.text.from_utf8(set_member(std.bytes.of_str(text).view_of(), keys, decide.json.uint(1))?)?
+}
+
+test "edits keep comments, order and trailing commas" {
+    let before = "{\n  // keep\n  \"z\": [1, 2,], /* , } */\n  \"mcp\": {\n    \"x\": 0 // last\n  },\n}\n"
+    let after = edit(before, ["mcp", "decide"])?
+    assert after.contains("// keep") && after.contains("/* , } */") && after.contains("// last")
+    assert after.contains("\"z\": [1, 2,]")
+    assert has_member(std.bytes.of_str(after).view_of(), "mcp")?
+    // Setting the same value again changes nothing.
+    assert edit(after, ["mcp", "decide"])? == after
+}
+
+test "missing parents are created and other types are refused" {
+    assert decide.json.decode(edit("{}", ["a", "b"])?)?.to_text(decide.json.WIRE) == "{\"a\":{\"b\":1}}"
+    for text in ["[]", "{\"a\":[]}", "{\"a\":null}", "{", "{} x", "{\"a\":1,,}"] {
+        let edited: Option<str> = try edit(text, ["a", "b"])
+        assert edited is .None
+    }
+}

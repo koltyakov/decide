@@ -1,0 +1,22 @@
+name: Set up Blood
+description: Installs Clang, the Blood toolchain pinned in package.blood, and the locked packages.
+runs:
+  using: composite
+  steps:
+    - name: Install Clang and musl
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -yqq clang lld musl-dev
+    - name: Install Clang
+      if: runner.os == 'macOS'
+      shell: bash
+      # Blood 0.0.22 does not build with Apple's Clang.
+      run: |
+        brew install --quiet llvm@20
+        echo "BLOOD_CC=$(brew --prefix llvm@20)/bin/clang" >> "$GITHUB_ENV"
+    - name: Install Blood
+      shell: bash
+      run: bash scripts/install-blood.sh "$RUNNER_TEMP/blood"
+    - name: Fetch locked packages
+      shell: bash
+      run: blood pkg fetch

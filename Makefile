@@ -1,79 +1,55 @@
 .DEFAULT_GOAL := help
-.PHONY: help tidy deps deps-update deps-check fmt fmt-check lint vet test test-race check cov bench build install uninstall bundle build-all release-local release-check vuln ci
+.PHONY: help deps deps-update skill check lint test build smoke install uninstall release-local release-check signing-test actionlint ci
 
-GO ?= go
+BLOOD ?= blood
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 BIN_DIR ?= bin
 DIST_DIR ?= dist
-COVER_PROFILE ?= tmp/coverage.out
-COVER_HTML ?= tmp/coverage.html
-GOLANGCI_LINT_VERSION ?= v2.14.0
-GOVULNCHECK_VERSION ?= v1.8.0
-ACTIONLINT_VERSION ?= v1.7.12
-PLATFORMS ?= linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64
-EXE := $(if $(filter windows,$(shell $(GO) env GOOS)),.exe,)
+# v1.7.12
+ACTIONLINT_IMAGE ?= rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
+HOST_OS := $(if $(EXE),windows,$(shell uname -s | tr '[:upper:]' '[:lower:]'))
+HOST_ARCH := $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,amd64)
+# Linux releases are static musl builds, which need musl-dev.
+MUSL_TARGET := $(if $(filter linux,$(HOST_OS)),$(if $(filter arm64,$(HOST_ARCH)),aarch64,x86_64)-unknown-linux-musl,)
+export BLOOD
 
 help:
-	@echo "make deps / tidy          Download dependencies / tidy go.mod"
-	@echo "make deps-update          Update dependencies to current minor/patch releases"
-	@echo "make deps-check           List available dependency updates"
-	@echo "make fmt / fmt-check      Format Go files / check formatting"
-	@echo "make lint / vet           Run pinned golangci-lint / go vet"
-	@echo "make test / test-race     Run native tests / race detector"
-	@echo "make check                Vet and race tests"
-	@echo "make cov / bench          Generate coverage HTML / run benchmarks"
-	@echo "make build / install      Build bin/decide / install it and refresh managed skills"
+	@echo "make deps / deps-update   Fetch locked Blood packages / update them"
+	@echo "make skill                Embed skills/decide/SKILL.md after editing it"
+	@echo "make check / lint / test  Type check / fail on lint warnings / run native tests"
+	@echo "make build / smoke        Build bin/decide / exercise it as a process, offline"
+	@echo "make install              Build, install it and refresh managed skills"
 	@echo "make uninstall            Run the per-user uninstaller; keeps credentials and integrations"
-	@echo "make bundle / build-all   Build six platform binaries and checksums"
-	@echo "make release-local        Build and verify a release bundle"
+	@echo "make release-local        Build and verify a release bundle for this platform"
 	@echo "make release-check        Verify the existing release bundle"
-	@echo "make vuln / ci            Scan dependencies / run all CI checks"
-
-tidy:
-	$(GO) mod tidy
+	@echo "make signing-test         Exercise the macOS signing script with simulated Apple tools"
+	@echo "make actionlint           Lint GitHub workflows; needs Docker"
+	@echo "make ci                   Run all local checks"
 
 deps:
-	$(GO) mod download
-	$(GO) mod tidy
+	$(BLOOD) pkg fetch
 
 deps-update:
-	$(GO) get -u -t ./...
-	$(GO) mod tidy
+	$(BLOOD) pkg update
 
-deps-check:
-	$(GO) list -m -u all
+skill:
+	$(BLOOD) run tools/embed_skill.blood
 
-fmt:
-	gofmt -w -s cmd internal skills
-
-fmt-check:
-	@files="$$(gofmt -s -l cmd internal skills)"; \
-	if [ -n "$$files" ]; then printf 'Unformatted Go files:\n%s\n' "$$files"; exit 1; fi
+check:
+	$(BLOOD) check
 
 lint:
-	$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run --timeout=5m
-
-vet:
-	$(GO) vet ./...
+	@$(BLOOD) lint --json | grep -q '"warnings":0,' || { $(BLOOD) lint | grep warning; exit 1; }
 
 test:
-	$(GO) test ./... -timeout=120s
-
-test-race:
-	$(GO) test -race ./... -timeout=120s
-
-check: vet test-race
-
-cov:
-	@mkdir -p "$(dir $(COVER_PROFILE))" "$(dir $(COVER_HTML))"
-	$(GO) test -race -coverprofile="$(COVER_PROFILE)" -covermode=atomic ./... -timeout=120s
-	$(GO) tool cover -html="$(COVER_PROFILE)" -o "$(COVER_HTML)"
-
-bench:
-	$(GO) test ./... -run '^$$' -bench . -benchmem
+	$(BLOOD) test
 
 build:
-	$(GO) run ./cmd/decide-bundle --binary "$(BIN_DIR)/decide$(EXE)" --version "$(VERSION)"
+	sh scripts/build.sh "$(BIN_DIR)/decide$(EXE)" "$(VERSION)"
+
+smoke: build
+	bash scripts/smoke.sh "$(BIN_DIR)/decide$(EXE)" "$(VERSION)"
 
 install: build
 	"$(BIN_DIR)/decide$(EXE)" install-self --refresh-skills
@@ -85,20 +61,19 @@ else
 	sh scripts/uninstall.sh
 endif
 
-bundle:
-	$(GO) run ./cmd/decide-bundle --out "$(DIST_DIR)" --platforms "$(PLATFORMS)" --version "$(VERSION)"
-
-build-all: bundle
-
-release-local: bundle
+release-local:
+	sh scripts/build.sh "$(DIST_DIR)/decide_$(HOST_OS)_$(HOST_ARCH)$(EXE)" "$(VERSION)" "$(MUSL_TARGET)"
+	bash scripts/smoke.sh "$(DIST_DIR)/decide_$(HOST_OS)_$(HOST_ARCH)$(EXE)" "$(VERSION)"
+	bash scripts/bundle.sh write "$(DIST_DIR)" "$(VERSION)" "$(HOST_OS)/$(HOST_ARCH)"
 	$(MAKE) release-check
 
 release-check:
-	$(GO) run ./cmd/decide-bundle --out "$(DIST_DIR)" --check
+	bash scripts/bundle.sh check "$(DIST_DIR)"
 
-vuln:
-	$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+signing-test:
+	bash scripts/test-macos-signing.sh
 
-ci: fmt-check lint check vuln build release-local
-	$(GO) mod verify
-	$(GO) run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
+actionlint:
+	docker run --rm -v "$(CURDIR):/repo:ro" -w /repo $(ACTIONLINT_IMAGE)
+
+ci: check lint test smoke release-local signing-test actionlint

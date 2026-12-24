@@ -1,0 +1,151 @@
+namespace decide.cli
+
+/// Local eligibility, not live authentication. A list omits the endpoint and store path even when
+/// the configuration is valid.
+priv fn provider_status(client: decide.jev.Client, o: decide.jev.Options, saved: decide.credentials.Connections, detail: bool) -> decide.json.Json needs { std.sys.Fs } fails { decide.fault.Error } {
+    let p = decide.jev.lookup(o.provider)?
+    let out = decide.json.object()
+    let resolved = client.resolve(o.clone())?
+    let model = resolved.effective_model(decide.json.object(), client.env)?
+    out.set("provider", decide.json.text(o.provider))
+    out.set("family", .Str(p.family_for(model)))
+    out.set("model", decide.json.text(model))
+    out.set("capabilities", p.capabilities_for(model).to_json())
+    out.set("configured", .Bool(saved.providers.contains_str(o.provider)))
+    out.set("keyEnvironment", decide.json.text(p.key_env))
+    out.set("keyStored", .Bool(saved.has_key(o.provider)))
+    out.set("keyAvailable", .Bool(false))
+    out.set("keySource", decide.json.text(""))
+    out.set("ready", .Bool(false))
+    if detail { out.set("store", decide.json.text(client.store)) } else { out.set("defaultModel", decide.json.text(p.model)) }
+    let settings = client.configuration(o.clone()) catch {
+        e => {
+            out.set("configurationError", decide.json.text(e.message))
+            return out
+        }
+    }
+    if detail { out.set("endpoint", decide.json.text(settings.endpoint)) }
+    let found = decide.credentials.key_for(client.store, settings.target()?, client.env) catch {
+        e => {
+            out.set("keyError", decide.json.text(e.message))
+            return out
+        }
+    }
+    out.set("keySource", decide.json.text(found.source))
+    out.set("keyAvailable", .Bool(true))
+    out.set("ready", .Bool(true))
+    out
+}
+
+pub fn App.providers(mut a: App, path: str) needs { World } fails { decide.fault.Error } {
+    let given = if a.args.rest.is_empty() { "" } else { a.args.rest[0].clone() }
+    if path == "providers use" { let _ = decide.jev.lookup(given)? }
+    a.connect_store()?
+    match path {
+        "providers list" => a.list_providers()?
+        "providers use" => {
+            decide.credentials.use_default(a.client.store, given)?
+            let out = decide.json.object()
+            out.set("ok", .Bool(true))
+            out.set("defaultProvider", .Str(given))
+            out.set("environmentOverride", .Bool(!decide.jev.env_text(a.client.env, "DECIDE_PROVIDER").is_empty()))
+            a.print(out)?
+        }
+        "providers connect" => a.connect(given)?
+        _ => {
+            let options = a.options.clone()
+            if !given.is_empty() { options.provider = move given }
+            let o = a.client.resolve(move options)?
+            let out = decide.json.object()
+            out.set("ok", .Bool(true))
+            out.set("provider", decide.json.text(o.provider))
+            match path {
+                "providers disconnect" => {
+                    decide.credentials.disconnect(a.client.store, o.provider)?
+                    let key_env = decide.jev.lookup(o.provider)?.key_env.clone()
+                    out.set("disconnected", .Bool(true))
+                    out.set("environmentOverride", .Bool(!decide.jev.env_text(a.client.env, key_env).is_empty()))
+                }
+                "providers test" => {
+                    test_connection(a.client, o)?
+                    out.set("verified", .Bool(true))
+                }
+                _ => {
+                    let saved = decide.credentials.read(a.client.store)?
+                    out = provider_status(a.client, o, saved, true)?
+                }
+            }
+            a.print(out)?
+        }
+    }
+}
+
+priv fn App.list_providers(a: App) needs { std.sys.Fs, std.sys.Stdio } fails { decide.fault.Error } {
+    let resolved = a.client.resolve(a.options.clone())?
+    let saved = decide.credentials.read(a.client.store)?
+    let rows = decide.json.list()
+    for name in decide.jev.PROVIDER_NAMES {
+        let selected = name == resolved.provider
+        let row = if selected {
+            provider_status(a.client, resolved, saved, false)?
+        } else {
+            provider_status(a.client, decide.jev.Options { provider: name.clone() }, saved, false)?
+        }
+        row.set("selected", .Bool(selected))
+        rows.push(move row)
+    }
+    let out = decide.json.object()
+    out.set("providers", move rows)
+    a.print(out)?
+}
+
+/// Verifies a connection before its settings and an entered key are saved together.
+priv fn App.connect(a: App, provider: str) needs { World } fails { decide.fault.Error } {
+    let options = a.options.clone()
+    options.provider = provider.clone()
+    let o = a.client.resolve(move options)?
+    let settings = a.client.configuration(o.clone())?
+    let target = settings.target()?
+    let found = decide.credentials.Found {}
+    if !a.args.on("key-stdin") { found = decide.credentials.connection_key(a.client.store, target, a.client.env)? }
+    if found.key.is_empty() { found = decide.credentials.Found { key: enter_key()?, source: "input" } }
+    if found.key.is_empty() || decide.credentials.has_newline(found.key) {
+        fail decide.fault.usage("API key must be a single non-empty line")
+    }
+    test_connection(a.client.with_key(target, found.key), settings)?
+    let entered = if found.source == "input" { found.key.clone() } else { "" }
+    let model = if o.model.is_empty() { o.default_model.clone() } else { o.model.clone() }
+    decide.credentials.save_verified(a.client.store, target, entered, decide.credentials.Connection { endpoint: o.endpoint.clone(), model: move model })?
+    let out = decide.json.object()
+    out.set("ok", .Bool(true))
+    out.set("provider", decide.json.text(o.provider))
+    out.set("verified", .Bool(true))
+    out.set("keySource", decide.json.text(found.source))
+    out.set("store", decide.json.text(a.client.store))
+    a.print(out)?
+}
+
+priv fn enter_key() -> str needs { World } fails { decide.fault.Error } {
+    let data: Vec<u8> = []
+    if stdin_is_terminal() {
+        let typed = std.sys.Tty.prompt_no_echo("API key: ", MAX_BYTES) catch {
+            e => fail if e.kind is .Other { .. } { decide.fault.interrupted() } else { decide.fault.usage("could not read API key") }
+        }
+        data = typed.into_vec()
+    } else {
+        data = read_file("-") catch {
+            e => fail if e.code == decide.fault.INTERRUPTED { e.clone() } else { decide.fault.usage("could not read API key") }
+        }
+    }
+    std.text.from_utf8_lossy(data).trim()
+}
+
+/// Uses free model discovery where a route is known to have it, else one small billable request.
+priv fn test_connection(client: decide.jev.Client, options: decide.jev.Options) needs { std.sys.Fs, std.sys.Random, http.Client } fails { decide.fault.Error } {
+    if options.provider == "official" || options.provider == "digitalocean" {
+        let _ = client.models(options.clone())?
+        return
+    }
+    let request = decide.jev.question("noul", decide.json.text("connection test"), decide.json.text("Is this a connection test?"))
+    let _ = client.evaluate(move request, options.clone())?
+}

@@ -1,0 +1,63 @@
+namespace decide
+
+/// Cancels the program's scope on Ctrl-C. If polling fails, the command runs on without a watcher.
+priv fn watch_interrupt(fd: i32, stop: std.tasks.CancelToken) needs { std.tasks.Tasks, std.sys.Poll } {
+    cancel_on_signal(fd, stop) ?? ()
+}
+
+priv fn cancel_on_signal(fd: i32, stop: std.tasks.CancelToken) needs { std.tasks.Tasks, std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while !stop.is_cancelled() {
+        events.clear()
+        if std.sys.Poll.wait(mut p, mut events, .None)? > 0 { stop.cancel() }
+    }
+}
+
+/// Runs one command and returns its exit code. Failures are one JSON object on stderr, except a
+/// rejected gate, whose result is already on stdout.
+priv fn execute(argv: [str], env: std.sys.EnvMap) -> u8 needs { decide.cli.World } {
+    let failure = match move try decide.cli.run(argv, env, VERSION) {
+        .Ok(_) => return 0
+        .Err(e) => move e
+    }
+    let code = if std.tasks.scope_cancelled() { decide.fault.INTERRUPTED } else { failure.code }
+    if code != decide.fault.REJECTED {
+        let out = decide.json.object()
+        out.set("ok", .Bool(false))
+        out.set("error", decide.json.text(failure.message))
+        out.set("code", decide.json.uint(code.to_u64()))
+        let line = out.to_text(decide.json.WIRE)
+        line.push("\n")
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(line).view_of()) ?? ()
+    }
+    code
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+        http.DnsLookup
+        // Endpoints are validated before use: plain HTTP is accepted for loopback hosts only.
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let argv: Vec<str> = []
+        while std.sys.Env.arg(argv.len()) is .Some(a) { argv.push(a) }
+        let env = std.sys.Env.snapshot()
+        let code: u8 = 0
+        let watcher = std.sys.Signals.open([.Int]) catch { std.sys.IoError { .. } => return execute(argv, env) }
+        let fd: i32 = -1
+        if std.sys.Signals.poll_fd(watcher) is .Some(b) { fd = b.raw_fd() }
+        scope {
+            let stop = std.tasks.scope_token()
+            let interrupts = fork { watch_interrupt(fd, stop) }
+            code = execute(argv, env)
+            stop.cancel()
+            interrupts.join_ok()
+        }
+        std.sys.Signals.close(move watcher) ?? ()
+        code
+    }
+}

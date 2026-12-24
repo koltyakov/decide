@@ -1,0 +1,46 @@
+namespace decide.installation
+
+const STALE: str = "<!-- Managed by decide -->\nold\n"
+
+test "refreshing updates managed skills only" {
+    // Symlinks need extra privileges on Windows.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let env = std.sys.EnvMap.empty()
+        let claude = locations("claude", dir.path(), "", env)?.skill
+        let codex = locations("codex", dir.path(), "", env)?.skill
+        let cursor = locations("cursor", dir.path(), "", env)?.skill
+        assert write_skill(claude, false)?
+        assert !write_skill(claude, false)?
+        decide.store.write(claude, std.bytes.of_str(STALE).view_of())?
+        decide.store.write(codex, b"my own notes\n")?
+        // A symlink to a managed file elsewhere is not followed.
+        let elsewhere = dir.join("elsewhere.md")?
+        decide.store.write(elsewhere, std.bytes.of_str(STALE).view_of())?
+        std.sys.Fs.make_dir_all(decide.store.parent(cursor))?
+        std.sys.Fs.symlink(elsewhere, cursor)?
+
+        assert refresh_skills(dir.path(), "", env)? == [claude.clone()]
+        assert std.sys.Fs.read_text(claude)? == decide.skill.TEXT
+        assert std.sys.Fs.read_text(codex)? == "my own notes\n"
+        assert std.sys.Fs.read_text(elsewhere)? == STALE
+        assert refresh_skills(dir.path(), "", env)?.is_empty()
+        assert (try write_skill(codex, false)).err() is .Some(_)
+    }
+}
+
+test "every client has a skill path, and legacy Windsurf has no project config" {
+    // The expected paths are Unix ones.
+    if std.os.target() is .Windows { return }
+    let env = std.sys.EnvMap.empty()
+    for client in client_names() {
+        let global = locations(client, "/home/me", "", env)?
+        assert global.skill.starts_with("/home/me/") && global.skill.ends_with("decide/SKILL.md")
+        assert locations(client, "/home/me", "/work", env)?.skill.starts_with("/work/")
+    }
+    assert locations("codex", "/home/me", "", env)?.mcp == "/home/me/.codex/config.toml"
+    assert locations("windsurf", "/home/me", "/work", env)?.mcp == ""
+    assert (try locations("nope", "/home/me", "", env)).err() is .Some(_)
+}

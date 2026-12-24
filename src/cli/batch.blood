@@ -1,0 +1,220 @@
+namespace decide.cli
+
+priv struct Job {
+    /// Position among dispatched records, which orders the output.
+    seq: u64
+    index: u64
+    line: Vec<u8>
+}
+
+priv struct Row {
+    seq: u64
+    /// Empty when an interrupt came before the record started.
+    text: str = ""
+    failed: bool = false
+    rejected: bool = false
+}
+
+priv struct Totals {
+    processed: u64 = 0
+    failures: u64 = 0
+    rejected: bool = false
+    write_error: Option<decide.fault.Error> = .None
+}
+
+/// Everything a worker shares.
+priv struct Work {
+    client: decide.jev.Client
+    recipe: decide.jev.Recipe
+    policies: Vec<decide.decision.Policy>
+    mode: decide.decision.Mode
+}
+
+pub fn App.batch(mut a: App) needs { World } fails { decide.fault.Error } {
+    let path = a.args.rest[0].clone()
+    if path == "-" { fail decide.fault.usage("batch requires a recipe file; stdin is reserved for JSONL states") }
+    let jobs = a.args.int("jobs", 1)
+    if jobs < 1 || jobs > 16 { fail decide.fault.usage("--jobs must be between 1 and 16") }
+    let from_index = a.args.int("from-index", 0)
+    if from_index < 0 { fail decide.fault.usage("--from-index must not be negative") }
+    let only_failed = a.args.text("only-failed")
+    if only_failed == "-" { fail decide.fault.usage("--only-failed requires a file; stdin is reserved for JSONL states") }
+    if a.args.text_or("output", "json") != "json" || a.pretty {
+        fail decide.fault.usage("batch writes compact JSONL; --output must be json and --pretty is unsupported")
+    }
+    let request = read_recipe(path)?
+    let x = Execution.of(a.args)?
+    a.connect_store()?
+    let options = a.client.resolve(a.options.clone())?
+    // Questions, assets and provider rules are validated, and images decoded, once. A recipe
+    // failure is a usage error, not N record errors.
+    let recipe = decide.jev.Recipe.new(move request, move options, a.client.env)?
+    x.validate(a.args, recipe.questions())?
+    let selected: Option<Set<u64>> = .None
+    if !only_failed.is_empty() { selected = .Some(failed_indices(only_failed, from_index.to_u64())?) }
+    let client = if x.mode is .Execute { a.client.preload(recipe)? } else { a.client.clone() }
+    let input = open_input(a.args.text_or("states", "-"))?
+    defer Input.close(move input)
+    let work = Work { client: move client, recipe: move recipe, policies: x.policies.clone(), mode: x.mode }
+    let (totals, input_error) = run_batch(work, mut input, jobs.to_u64(), from_index.to_u64(), move selected)
+    if totals.write_error is .Some(e) { fail e.clone() }
+    if std.tasks.scope_cancelled() { fail decide.fault.interrupted() }
+    if input_error is .Some(e) { fail e.clone() }
+    if totals.failures > 0 {
+        fail decide.fault.Error {
+            code: decide.fault.BATCH
+            message: "batch completed with ${totals.failures} failed records out of ${totals.processed}; requests were not retried"
+        }
+    }
+    if totals.rejected {
+        fail decide.fault.Error { code: decide.fault.REJECTED, message: "one or more batch decision gates were not met" }
+    }
+}
+
+/// Reads records here, evaluates them on `jobs` workers, and writes rows in input order from one
+/// writer. `window` bounds records dispatched but not yet written.
+priv fn run_batch(work: Work, mut input: Input, jobs: u64, from_index: u64, move selected: Option<Set<u64>>) -> (Totals, Option<decide.fault.Error>) needs { World } {
+    let queue: std.sync.Channel<Job> = std.sync.Channel.new(1)
+    let done: std.sync.Channel<Row> = std.sync.Channel.new(2 * jobs)
+    let window: std.sync.Channel<u64> = std.sync.Channel.new(2 * jobs)
+    let totals = Totals {}
+    let problem: Option<decide.fault.Error> = .None
+    scope {
+        let stop = std.tasks.scope_token()
+        let writer = fork { write_rows(done, window, stop) }
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..jobs { workers.push_linear(fork { evaluate_jobs(work, queue, done) }) }
+        problem = queue_jobs(mut input, from_index, move selected, queue, window)
+        queue.close()
+        (move workers).drain_with { move t => t.join_ok() }
+        done.close()
+        totals = writer.join_ok()
+    }
+    queue.release()
+    done.release()
+    window.release()
+    (move totals, move problem)
+}
+
+priv fn queue_jobs(mut input: Input, from_index: u64, move selected: Option<Set<u64>>, queue: std.sync.Channel<Job>, window: std.sync.Channel<u64>) -> Option<decide.fault.Error> needs { World } {
+    let choosy = selected is .Some(_)
+    let wanted = move selected ?? Set.new()
+    let index: u64 = 0
+    let seq: u64 = 0
+    while !choosy || wanted.len() > 0 {
+        let next = input.line(MAX_BYTES) catch {
+            e => return .Some(if e.code == decide.fault.INTERRUPTED { e.clone() } else {
+                decide.fault.usage("cannot read JSONL states; each line must be at most 32 MiB")
+            })
+        }
+        let .Some(line) = move next else { break }
+        if std.text.from_utf8_lossy(line).trim().is_empty() { continue }
+        let i = index
+        index += 1
+        if i < from_index || (choosy && !wanted.contains(i)) { continue }
+        // Reserve output space before dispatch, so finished rows never pile up behind a slow one.
+        if window.send(seq) is .Err(_) { return .Some(decide.fault.interrupted()) }
+        if queue.send(Job { seq, index: i, line: move line }) is .Err(_) { return .Some(decide.fault.interrupted()) }
+        seq += 1
+        wanted.remove(i)
+    }
+    if wanted.len() > 0 {
+        let missing = wanted.items()
+        missing.sort()
+        let names = std.text.join(["$n" for n in missing], " ")
+        return .Some(decide.fault.usage("states input is missing --only-failed indices [$names]"))
+    }
+    .None
+}
+
+priv fn evaluate_jobs(work: Work, queue: std.sync.Channel<Job>, done: std.sync.Channel<Row>) needs { std.sys.Fs, std.sys.Random, http.Client } {
+    loop {
+        let job = queue.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let seq = job.seq
+        let row = if std.tasks.scope_cancelled() { Row { seq } } else { evaluate_job(work, job) }
+        if done.send(move row) is .Err(_) { return }
+    }
+}
+
+priv fn evaluate_job(work: Work, job: Job) -> Row needs { std.sys.Fs, std.sys.Random, http.Client } {
+    let out = decide.json.object()
+    out.append("index", decide.json.uint(job.index))
+    let row = Row { seq: job.seq }
+    try {
+        let prepared = work.recipe.prepare(decide.jev.decode(job.line)?)?
+        let result = decide.decision.run(work.client, prepared, work.policies, work.mode)?
+        out.append("ok", .Bool(true))
+        out.append("response", result.response.clone())
+        if result.rejected {
+            out.append("code", decide.json.uint(decide.fault.REJECTED.to_u64()))
+            row.rejected = true
+        }
+    } catch { e => {
+        out.append("ok", .Bool(false))
+        out.append("error", decide.json.text(e.message))
+        out.append("code", decide.json.uint(e.code.to_u64()))
+        row.failed = true
+    } }
+    row.text = out.to_text(decide.json.Style {})
+    row.text.push("\n")
+    row
+}
+
+/// Holds rows that finish early until every earlier row is written.
+priv fn write_rows(done: std.sync.Channel<Row>, window: std.sync.Channel<u64>, stop: std.tasks.CancelToken) -> Totals needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let totals = Totals {}
+    let early: Map<u64, Row> = Map.new()
+    let next: u64 = 0
+    loop {
+        // An interrupt ends the wait early, but rows in flight still arrive until the close.
+        let row = done.recv() catch { std.sync.ChannelClosed { .. } => {
+            if done.is_closed() { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        } }
+        early.put(row.seq, move row)
+        while early.contains(next) {
+            let r = early.take_or(next, Row { seq: next })
+            next += 1
+            let _ = window.try_recv()
+            if r.text.is_empty() || totals.write_error is .Some(_) { continue }
+            try { print_text(r.text)? } catch { e => {
+                totals.write_error = .Some(e.clone())
+                stop.cancel()
+                continue
+            } }
+            totals.processed += 1
+            if r.failed { totals.failures += 1 }
+            if r.rejected { totals.rejected = true }
+        }
+    }
+    totals
+}
+
+/// Indices whose last result failed, across concatenated runs. A successful response, including a
+/// rejected gate, clears a prior failure.
+priv fn failed_indices(path: str, from_index: u64) -> Set<u64> needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    let input = Input.file(path) catch { _ => fail decide.fault.usage("cannot open --only-failed file") }
+    defer Input.close(move input)
+    let failed: Set<u64> = Set.new()
+    loop {
+        let .Some(line) = input.line(2 * MAX_BYTES)? else { break }
+        if std.text.from_utf8_lossy(line).trim().is_empty() { continue }
+        let .Some(row) = prior_row(line) else { fail decide.fault.usage("--only-failed must be decide batch JSONL output") }
+        let (index, ok) = row
+        if index < from_index { continue }
+        if ok { let _ = failed.remove(index) } else { let _ = failed.insert(index) }
+    }
+    failed
+}
+
+priv fn prior_row(line: [u8]) -> Option<(u64, bool)> {
+    let row = decide.json.decode(line) ?? decide.json.Json.Null
+    let .Some(index) = row.get("index") else { return .None }
+    let .Some(ok) = row.get("ok") else { return .None }
+    let .Num(raw) = index else { return .None }
+    let .Bool(done) = ok else { return .None }
+    let n = parse_int(raw) ?? -1
+    if n < 0 || raw.starts_with("-") { return .None }
+    .Some((n.to_u64(), done))
+}

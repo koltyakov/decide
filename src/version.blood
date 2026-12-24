@@ -1,0 +1,4 @@
+namespace decide
+
+/// `scripts/build.sh` replaces this in the copy it builds.
+pub const VERSION: str = "dev"

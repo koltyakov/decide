@@ -1,0 +1,151 @@
+namespace decide.installation
+
+/// Marks a decide executable. Releases up to v0.2.3 were Go programs, whose build metadata holds
+/// these bytes. This constant puts them in current builds too, so either can be upgraded.
+const BUILD_MARKER: str = "path\tgithub.com/koltyakov/decide/cmd/decide\n"
+
+const CHUNK: u64 = 1_048_576
+
+pub struct SelfResult {
+    pub changed: bool = false
+    pub path_added: bool = false
+    pub on_path: bool = false
+}
+
+/// The per-user destination shared with the release installers: `DECIDE_INSTALL_DIR`, else
+/// `~/.local/bin` or `%LOCALAPPDATA%\Programs\decide`.
+pub fn binary_path(env: std.sys.EnvMap) -> str needs { std.sys.Fs } fails { decide.fault.Error } {
+    let windows = std.os.target() is .Windows
+    let dir = env.get("DECIDE_INSTALL_DIR") ?? ""
+    if dir.is_empty() {
+        if windows {
+            let local = env.get("LOCALAPPDATA") ?? ""
+            if local.is_empty() { fail decide.fault.failure("LOCALAPPDATA is not set; set DECIDE_INSTALL_DIR") }
+            dir = std.path.join(std.path.join(local, "Programs"), "decide")
+        } else {
+            dir = std.path.join(std.path.join(decide.credentials.home(env)?, ".local"), "bin")
+        }
+    }
+    absolute(std.path.join(dir, if windows { "decide.exe" } else { "decide" }))?
+}
+
+@derive(Copy, Eq)
+priv enum Plan { Keep, Create, Overwrite }
+
+/// Decides what installing `source` at `dest` would do, without writing anything. An existing
+/// destination is never executed: identical bytes are kept, and any other file must be a build
+/// of decide.
+priv fn plan_install(source: str, dest: str) -> Plan needs { std.sys.Fs } fails { decide.fault.Error } {
+    let from = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(source)) catch { e => fail decide.fault.io("stat", source, e) }
+    if !(from.kind is .File) { fail decide.fault.failure("source executable is not a regular file") }
+    let to = match move try std.sys.Fs.lstat(dest) {
+        .Ok(st) => move st
+        .Err(e) => if e.kind is .NotFound { return .Create } else { fail decide.fault.io("lstat", dest, e) }
+    }
+    if !(to.kind is .File) { fail decide.fault.failure("installation destination is not a regular file: $dest") }
+    if from.inode == to.inode && from.dev == to.dev || file_sha256(source)? == file_sha256(dest)? { return .Keep }
+    if !is_decide_build(dest)? { fail decide.fault.failure("existing executable is not a decide installation: $dest") }
+    .Overwrite
+}
+
+/// Copies `source` to `dest` in one rename when `plan_install` allows it.
+pub fn install_self(source: str, dest: str, env: std.sys.EnvMap) -> SelfResult needs { std.sys.Fs } fails { decide.fault.Error } {
+    let result = SelfResult {}
+    let plan = plan_install(source, dest)?
+    if plan != .Keep {
+        replace_binary(source, dest, plan == .Overwrite)?
+        result.changed = true
+    }
+    let dir = decide.store.parent(dest)
+    for entry in std.path.split_paths(env.get("PATH") ?? "") {
+        if !entry.is_empty() && absolute(entry)? == dir { result.on_path = true }
+    }
+    result
+}
+
+/// Hashes a file without holding all of it in memory.
+pub fn file_sha256(path: str) -> str needs { std.sys.Fs } fails { decide.fault.Error } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let h = std.crypto.Sha256.new()
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+            h.update(buf.view_of())
+            buf.clear()
+        }
+        let sum = h.finish()
+        std.enc.hex_str(sum)
+    } catch { e => fail decide.fault.io("read", path, e) }
+}
+
+/// ELF, 64-bit Mach-O and PE files. Scripts and source code can quote the marker, so it only
+/// counts inside one of these.
+priv fn is_executable(head: [u8]) -> bool {
+    head.starts_with(b"\x7fELF") || head.starts_with(b"\xcf\xfa\xed\xfe") || head.starts_with(b"MZ")
+}
+
+priv fn is_decide_build(path: str) -> bool needs { std.sys.Fs } fails { decide.fault.Error } {
+    let needle = std.bytes.of_str(BUILD_MARKER)
+    let executable = false
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+            if !executable && buf.len() >= 4 {
+                if !is_executable(buf.view_of()) { return false }
+                executable = true
+            }
+            if buf.len() < CHUNK { continue }
+            if holds(buf.view_of(), needle.view_of()) { return true }
+            // Keep a tail, since the marker can straddle two reads.
+            buf.consume(buf.len() - needle.len())
+        }
+        executable && holds(buf.view_of(), needle.view_of())
+    } catch { e => fail decide.fault.io("read", path, e) }
+}
+
+priv fn holds(data: [u8], needle: [u8]) -> bool { std.bytes.find(data, 0, data.len(), needle) < data.len() }
+
+/// Stages a complete, synced copy beside `dest` and renames it into place, so an interrupted
+/// install never leaves a partial executable.
+priv fn replace_binary(source: str, dest: str, exists: bool) needs { std.sys.Fs } fails { decide.fault.Error } {
+    let dir = decide.store.parent(dest)
+    let suffix = if dest.ends_with(".exe") { ".exe" } else { "" }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let (fd, staged) = decide.store.create_temp(dir, ".decide-install-", suffix, 0x1ed)?
+        errdefer decide.store.remove_quiet(staged)
+        copy_into(move fd, source)?
+        if file_sha256(source)? != file_sha256(staged)? { fail decide.fault.failure("staged executable does not match the source") }
+        if std.os.target() is .Windows && exists { set_aside(dir, dest)? }
+        std.sys.Fs.rename(staged, dest)?
+        decide.store.sync_dir(dir)
+    } catch {
+        std.sys.IoError { kind, path } => fail decide.fault.io("install", dest, std.sys.IoError { kind, path })
+        decide.fault.Error { code, message } => fail decide.fault.Error { code, message }
+    }
+}
+
+priv fn copy_into(move out: std.os.Fd, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move out)?
+    let input = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some(input, mut buf)? > 0 {
+        std.sys.Fs.write_all(out, buf.view_of())?
+        buf.clear()
+    }
+    std.sys.Fs.sync(out, .Stable)?
+}
+
+/// Windows can rename a running executable but not overwrite it. Copies left by earlier upgrades
+/// are removed once nothing runs them.
+priv fn set_aside(dir: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with(".decide-old-") { decide.store.remove_quiet(std.path.join(dir, entry.name)) }
+    }
+    let (_, n) = std.sys.Fs.temp_seed(dest)
+    std.sys.Fs.rename(dest, std.path.join(dir, ".decide-old-$n.exe"))?
+}

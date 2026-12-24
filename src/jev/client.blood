@@ -1,0 +1,307 @@
+namespace decide.jev
+
+const ERROR_PREFIX: u64 = 65_536
+
+/// Credentials, connection settings and limits shared by every call.
+pub struct Client {
+    pub store: str
+    pub env: std.sys.EnvMap
+    pub timeout_ms: u64 = 60_000
+    pub version: str
+    /// An in-memory connection probe or batch key, valid for `key_target` only.
+    key: str = ""
+    key_target: Option<decide.credentials.Target> = .None
+}
+
+/// Scopes a key to one route for this client only.
+pub fn Client.with_key(c: Client, target: decide.credentials.Target, key: str) -> Client {
+    Client {
+        store: c.store.clone(), env: c.env.clone(), timeout_ms: c.timeout_ms, version: c.version.clone()
+        key: key.clone(), key_target: .Some(target.clone())
+    }
+}
+
+/// Resolves the recipe's credential once, so a batch does not reread the store for every record. A
+/// lookup failure leaves the client unchanged and is reported by each call.
+pub fn Client.preload(c: Client, r: Recipe) -> Client needs { std.sys.Fs } fails { decide.fault.Error } {
+    let target = r.options.target()?
+    match try c.key_for(target) {
+        .Ok(key) => c.with_key(target, key)
+        .Err(_) => c.clone()
+    }
+}
+
+priv fn Client.key_for(c: Client, target: decide.credentials.Target) -> str needs { std.sys.Fs } fails { decide.fault.Error } {
+    if !c.key.is_empty() {
+        if c.key_target is .Some(t) {
+            if t == target { return c.key.clone() }
+        }
+        fail decide.fault.auth("API key does not match the selected provider endpoint")
+    }
+    let found = decide.credentials.key_for(c.store, target, c.env)?
+    found.key.clone()
+}
+
+/// Applies flag > environment > saved connection > built-in precedence. Saved model defaults stay
+/// below a model carried by a request.
+pub fn Client.resolve(c: Client, move o: Options) -> Options needs { std.sys.Fs } fails { decide.fault.Error } {
+    let saved = decide.credentials.read(c.store)?
+    if o.provider.is_empty() { o.provider = env_text(c.env, "DECIDE_PROVIDER") }
+    if o.provider.is_empty() { o.provider = saved.default.clone() }
+    if o.provider.is_empty() { o.provider = "official" }
+    let _ = lookup(o.provider)?
+    let connection = saved.connection(o.provider)
+    if o.endpoint.is_empty() { o.endpoint = env_endpoint(c.env, o.provider) }
+    if o.endpoint.is_empty() { o.endpoint = connection.endpoint.clone() }
+    if o.default_model.is_empty() { o.default_model = connection.model.clone() }
+    o
+}
+
+/// Effective connection settings, without authenticating.
+pub fn Client.configuration(c: Client, move o: Options) -> Options needs { std.sys.Fs } fails { decide.fault.Error } {
+    c.resolve(move o)?.resolve(decide.json.object(), c.env)?
+}
+
+pub fn Client.evaluate(c: Client, move request: decide.json.Json, move options: Options) -> decide.json.Json needs { std.sys.Fs, std.sys.Random, http.Client } fails { decide.fault.Error } {
+    let resolved = c.resolve(move options)?
+    c.execute(prepare(move request, move resolved, c.env)?)?
+}
+
+/// Validates and encodes a request without loading credentials or using the network.
+pub fn prepare(move request: decide.json.Json, move options: Options, env: std.sys.EnvMap) -> Prepared needs { std.sys.Random } fails { decide.fault.Error } {
+    if !request.is_object() { fail decide.fault.usage("request must be a JSON object with named questions") }
+    let state = (request.get("state") ?? decide.json.Json.Null).to_owned()
+    validate_state(state)?
+    Recipe.new(move request, move options, env)?.prepare(move state)?
+}
+
+/// Sends a prepared request once.
+pub fn Client.execute(c: Client, p: Prepared) -> decide.json.Json needs { std.sys.Fs, http.Client } fails { decide.fault.Error } {
+    let key = c.key_for(p.target)?
+    if decide.credentials.has_newline(key) { fail decide.fault.auth("invalid API key") }
+    let result = provider_response(c.send(.Post, p.endpoint, p.headers, key, p.body)?, p.provider)?
+    let answers = result.take("answers") ?? decide.json.Json.Null
+    if !answers.is_object() { fail decide.fault.failure("API response has no answers object") }
+    if p.questions is .Obj(specs) {
+        for spec in specs {
+            let answer = answers.take(spec.key) ?? decide.json.Json.Null
+            if !answer.is_object() { fail decide.fault.failure("API response is missing a requested answer") }
+            if p.provider == "vercel" && answer.is_str("type", "boolean") {
+                answer.set("type", decide.json.text("noul"))
+                answer.set("noul", answer.take("probability") ?? decide.json.Json.Null)
+            }
+            validate_answer(answer, spec.value)?
+            if p.provider == "vercel" { answer.remove("type") }
+            answers.set(spec.key, move answer)
+        }
+    }
+    result.set("answers", move answers)
+    result
+}
+
+/// Queries the selected provider's catalog without rewriting its response shape.
+pub fn Client.models(c: Client, move options: Options) -> decide.json.Json needs { std.sys.Fs, http.Client } fails { decide.fault.Error } {
+    let o = c.configuration(move options)?
+    if !lookup(o.provider)?.capabilities.models {
+        fail decide.fault.usage("model discovery is not supported by this provider")
+    }
+    let route = catalog_route(o)?
+    let key = c.key_for(o.target()?)?
+    let result = c.send(.Get, route.endpoint, [], key, [])?
+    let missing = decide.fault.failure("API response has no ${route.list} model array")
+    let .Some(models) = result.get(route.list) else { fail missing }
+    let .List(items) = models else { fail missing }
+    for item in items {
+        let named = match item.get(route.id) {
+            .Some(id) => nonempty(id)
+            .None => false
+        }
+        if !named { fail decide.fault.failure("API returned an invalid model entry") }
+    }
+    result
+}
+
+priv struct Catalog {
+    endpoint: str
+    list: str
+    id: str
+}
+
+priv fn catalog_route(o: Options) -> Catalog fails { decide.fault.Error } {
+    let (suffix, path) = match o.provider {
+        "opencode" | "opencode-go" => ("/systemone/v1/systemone", "/v1/models")
+        "openrouter" => ("/alpha/decisions", "/v1/models?output_modalities=decisions")
+        _ => ("/systemone", "/models")
+    }
+    let base = o.endpoint.strip_suffix(suffix) catch {
+        _ => fail decide.fault.usage("${o.provider} model discovery requires an endpoint ending in $suffix")
+    }
+    let named = o.provider == "official" || o.provider == "custom"
+    Catalog { endpoint: "$base$path", list: if named { "models" } else { "data" }, id: if named { "name" } else { "id" } }
+}
+
+priv fn Client.send(c: Client, method: http.Method, endpoint: str, headers: [Header], key: str, body: [u8]) -> decide.json.Json needs { http.Client } fails { decide.fault.Error } {
+    let request = http.ClientRequest.new(method, endpoint)
+    let limit = if c.timeout_ms == 0 { 1 } else { c.timeout_ms }
+    request.timeout = http.ClientTimeout { connect_ms: limit, headers_ms: limit, total_ms: limit, idle_ms: limit }
+    request.max_response_bytes = MAX_BYTES
+    if body.len() > 0 { request.body = .Bytes { data: body.to_vec() } }
+    try {
+        for h in headers { request.headers.set(h.name, h.value)? }
+        request.headers.set("Authorization", "Bearer $key")?
+        request.headers.set("User-Agent", "decide/${c.version}")?
+    } catch { _ => fail decide.fault.remote("API connection failed; not retried") }
+    // The transport is single-hop: it never forwards credentials or replays a POST.
+    let res = http.Client.execute(request) catch { e => fail transport_fault(e) }
+    if res.status < 200 || res.status >= 300 { fail status_fault(res) }
+    let invalid = decide.fault.remote("API returned invalid JSON object")
+    let result = decode(res.body) catch { _ => fail invalid }
+    if !result.is_object() { fail invalid }
+    result
+}
+
+priv fn transport_fault(e: http.ClientError) -> decide.fault.Error {
+    if std.tasks.scope_cancelled() { return decide.fault.remote("API request cancelled or timed out; not retried") }
+    match e {
+        .Request { kind, .. } => match kind {
+            .Cancelled | .Timeout { .. } => decide.fault.remote("API request cancelled or timed out; not retried")
+            .InvalidUrl { .. } => decide.fault.usage("invalid API request")
+            .BodyRead { .. } => decide.fault.remote("API response unreadable or exceeds 32 MiB")
+            _ => decide.fault.remote("API connection failed; not retried")
+        }
+        .Response { .. } => decide.fault.remote("API response unreadable or exceeds 32 MiB")
+    }
+}
+
+/// Error bodies can echo credentials or private input, so only a fixed, documented error code is
+/// ever matched in them and body text is never reported.
+priv fn status_fault(res: http.ClientResponse) -> decide.fault.Error {
+    let code = match res.status {
+        401 | 403 => decide.fault.AUTH
+        408 | 429 => decide.fault.REMOTE
+        s => if s >= 500 { decide.fault.REMOTE } else { decide.fault.FAILURE }
+    }
+    let end = if res.body.len() < ERROR_PREFIX { res.body.len() } else { ERROR_PREFIX }
+    let hint = status_hint(res.status, res.body.view_range(0, end))
+    decide.fault.Error { code, message: "API HTTP ${res.status}$hint; not retried${response_details(res.headers)}" }
+}
+
+/// Names documented TypeSafe failure meanings.
+priv fn status_hint(status: u16, body: [u8]) -> str {
+    match status {
+        400 => if std.text.from_utf8_lossy(body).contains("max_tokens_exceeded") {
+            " (max_tokens_exceeded: request exceeds the model's context length)"
+        } else {
+            " (request rejected by API validation)"
+        }
+        413 => " (request body exceeds the API limit)"
+        415 => " (unsupported or layered Content-Encoding)"
+        422 => " (request failed API schema validation)"
+        429 => " (rate limited)"
+        529 => " (API overloaded)"
+        _ => ""
+    }
+}
+
+/// Reports validated scheduling and support headers. Values outside strict formats are dropped.
+priv fn response_details(headers: http.ClientHeaders) -> str {
+    let out = ""
+    let retry = (headers.get("Retry-After") ?? "").trim()
+    if !retry.is_empty() {
+        let seconds = std.text.parse_u64(retry) ?? 604_801
+        if seconds <= 604_800 {
+            out.push("; retry-after ${seconds}s")
+        } else if http.parse_date(retry) is .Some(at) {
+            out.push("; retry-after ${std.time.format_rfc3339(at)}")
+        }
+    }
+    for name in ["X-Request-Id", "Request-Id", "Cf-Ray"] {
+        let id = headers.get(name) ?? ""
+        if is_request_id(id) {
+            out.push("; request id $id")
+            break
+        }
+    }
+    out
+}
+
+priv fn is_request_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 128 && std.bytes.of_str(id).view_of().all { c =>
+        std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == ':' || c == '-'
+    }
+}
+
+priv fn validate_answer(answer: decide.json.Json, spec: decide.json.Json) fails { decide.fault.Error } {
+    let kind = (spec.str_at("type") ?? "").to_owned()
+    if answer.has("type") && !answer.is_str("type", kind) {
+        fail decide.fault.failure("API answer type does not match its question")
+    }
+    let valid = match answer.get(kind) {
+        .Some(value) => valid_value(kind, value, spec)
+        .None => false
+    }
+    if !valid { fail decide.fault.failure("API returned an invalid $kind answer") }
+}
+
+priv fn valid_value(kind: str, value: decide.json.Json, spec: decide.json.Json) -> bool {
+    match kind {
+        "box" => {
+            let top = edge(value, "top")
+            let left = edge(value, "left")
+            top >= 0.0 && left >= 0.0 && edge(value, "bottom") > top && edge(value, "right") > left
+        }
+        "choice" => {
+            let .Some(key) = value.as_str() else { return false }
+            match spec.get("criteria") {
+                .Some(options) => options.has(key)
+                .None => false
+            }
+        }
+        // Scores may be fractional expected levels, not just integer indices.
+        _ => {
+            let max: f64 = if kind == "score" { (levels(spec) - 1).to_f64() } else { 1.0 }
+            let n = value.as_f64() ?? -1.0
+            n >= 0.0 && n <= max
+        }
+    }
+}
+
+/// A box edge from 0 to 1, or -1 when it is missing or out of range.
+priv fn edge(value: decide.json.Json, name: str) -> f64 {
+    let .Some(v) = value.get(name) else { return -1.0 }
+    let n = v.as_f64() ?? -1.0
+    if n >= 0.0 && n <= 1.0 { n } else { -1.0 }
+}
+
+/// Local capabilities, without loading a key or contacting an API. They are not proof of live
+/// model availability or account access.
+pub fn Client.describe(c: Client, move options: Options) -> decide.json.Json needs { std.sys.Fs } fails { decide.fault.Error } {
+    let o = c.configuration(move options)?
+    let p = lookup(o.provider)?
+    let capabilities = p.capabilities_for(o.model)
+    let kinds = decide.json.texts(["noul", "choice", "score"])
+    if capabilities.box { kinds.push(decide.json.text("box")) }
+    let permissions = decide.json.object()
+    permissions.set("experimentalImages", .Bool(o.images))
+    permissions.set("longContext", .Bool(o.long_context))
+    permissions.set("compression", decide.json.text(o.compression))
+    let available = decide.json.object()
+    available.set("images", .Bool(capabilities.images != "none" && o.images))
+    available.set("box", .Bool(capabilities.box && o.images))
+    available.set("longContext", .Bool(capabilities.long_context && o.long_context))
+    let limits = decide.json.object()
+    limits.set("bodyBytes", decide.json.uint(MAX_BYTES))
+    limits.set("imageBytes", decide.json.uint(MAX_IMAGE_BYTES))
+    limits.set("contentDepth", decide.json.uint(MAX_DEPTH))
+    let out = decide.json.object()
+    out.set("provider", decide.json.text(o.provider))
+    out.set("family", .Str(p.family_for(o.model)))
+    out.set("model", decide.json.text(o.model))
+    out.set("capabilities", capabilities.to_json())
+    out.set("questionTypes", move kinds)
+    out.set("permissions", move permissions)
+    out.set("available", move available)
+    out.set("limits", move limits)
+    out.set("verified", .Bool(false))
+    out
+}

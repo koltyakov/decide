@@ -36,4 +36,4 @@ Publish task-focused skill metadata and MCP tool descriptions, schemas, and anno
 
 ## Keep the executable self-contained
 
-CLI and MCP share one Go client and workflow implementation. Skills are embedded. There is no Python runtime, subprocess adapter, daemon, or dependency on the reference project. Control's integration and Go release conventions are reused where they fit, without its distributed execution machinery.
+CLI and MCP share one client and workflow implementation. Skills are embedded. There is no language runtime, subprocess adapter, daemon, or dependency on the reference project. Control's integration and release conventions are reused where they fit, without its distributed execution machinery.

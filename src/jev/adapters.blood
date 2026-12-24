@@ -1,0 +1,123 @@
+namespace decide.jev
+
+priv fn checks_media_parts(provider: str) -> bool {
+    provider == "openrouter" || provider == "llmgateway" || provider == "opencode" || provider == "opencode-go"
+}
+
+/// Checks state-independent provider rules. `has_images` covers assets, attachments and native
+/// parts outside the state.
+priv fn validate_provider(request: decide.json.Json, o: Options, c: Capabilities, has_images: bool) fails { decide.fault.Error } {
+    let p = o.provider.clone()
+    if request.get("questions") is .Some(questions) {
+        if questions is .Obj(members) {
+            for m in members { validate_provider_question(m.value, p, c)? }
+        }
+    }
+    if has_images { validate_images(o, c, true, false)? }
+    if o.long_context && !c.long_context {
+        fail decide.fault.usage("$p: the TypeSafe --long-context opt-in is not supported; this provider has its own context limit")
+    }
+    match p {
+        "digitalocean" | "cloudflare" | "aimlapi" | "openrouter" | "opencode" | "opencode-go" | "llmgateway" | "ngrok" => {
+            if request.get("images") is .Some(images) {
+                let empty_list = images is .List(_) && images.len() == 0
+                if p != "aimlapi" || !empty_list {
+                    fail decide.fault.usage("$p: top-level images are not supported; use referenced assets where the provider supports them")
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn validate_provider_question(q: decide.json.Json, p: str, c: Capabilities) fails { decide.fault.Error } {
+    if q.is_str("type", "box") && !c.box { fail decide.fault.usage("$p: box is not supported by this provider/model") }
+    if p == "aimlapi" && q.lacks("instructions") {
+        fail decide.fault.usage("$p: each question requires text or structured instructions")
+    }
+    if p == "cloudflare" && !q.has("instructions") {
+        fail decide.fault.usage("$p: each question requires an instructions field")
+    }
+    if (p == "aimlapi" || p == "cloudflare" || p == "llmgateway") && q.is_str("type", "score") && levels(q) < 2 {
+        fail decide.fault.usage("$p: score requires at least two criteria levels")
+    }
+}
+
+/// Checks image permissions once the state's images are known.
+priv fn validate_images(o: Options, c: Capabilities, has_images: bool, needs_image: bool) fails { decide.fault.Error } {
+    if needs_image && !has_images { fail decide.fault.usage("${o.provider}: box requires an image asset") }
+    if !has_images { return }
+    if c.images == "none" {
+        fail decide.fault.usage("${o.provider}: TypeSafe image assets are not supported by this provider/model")
+    }
+    if !o.images {
+        fail decide.fault.usage("${o.provider}: images and box are experimental; pass --experimental-images to opt in")
+    }
+}
+
+priv fn has_box(request: decide.json.Json) -> bool {
+    let .Some(questions) = request.get("questions") else { return false }
+    let .Obj(members) = questions else { return false }
+    members.any { m => m.value.is_str("type", "box") }
+}
+
+/// One wire header, named in Go's canonical form so previews match the Go build.
+@derive(Eq)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+priv fn push_header(mut headers: Vec<Header>, name: str, value: str) {
+    headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+/// Translates a request into the provider's shape and adds its headers.
+priv fn provider_request(move payload: decide.json.Json, o: Options, matcher: Option<Matcher>, mut headers: Vec<Header>) -> decide.json.Json fails { decide.fault.Error } {
+    // TypeSafe requires the images opt-in for assets and for Box questions.
+    if (o.provider == "official" || o.provider == "custom") && (!payload.lacks("assets") || has_box(payload)) {
+        push_header(mut headers, "Typesafe-Danger-Zone-Images", "true")
+    }
+    if o.long_context { push_header(mut headers, "Typesafe-Danger-Zone-Long-Context", "true") }
+    match o.provider {
+        "openrouter" => return openrouter_assets(move payload, matcher)?
+        "cloudflare" => {
+            payload.remove("model")
+            let envelope = decide.json.object()
+            envelope.set("model", decide.json.text(o.model))
+            envelope.set("input", move payload)
+            return envelope
+        }
+        "vercel" => {
+            payload.remove("model")
+            push_header(mut headers, "Ai-Model-Id", o.model)
+            push_header(mut headers, "Ai-Gateway-Protocol-Version", "0.0.1")
+            push_header(mut headers, "Ai-Gateway-Auth-Method", "api-key")
+            push_header(mut headers, "Ai-Evaluation-Model-Specification-Version", "4")
+            let questions = decide.json.object()
+            for m in move (payload.take("questions") ?? decide.json.object()).into_members() {
+                let decide.json.Member { key, value } = move m
+                if value.is_str("type", "noul") { value.set("type", decide.json.text("boolean")) }
+                questions.append(key, move value)
+            }
+            payload.set("questions", move questions)
+        }
+        _ => {}
+    }
+    payload
+}
+
+/// Unwraps Workers AI envelopes. Jev's catalog documents a native response, while Workers AI also
+/// returns REST envelopes. An explicit failure or a malformed envelope never falls back to answers.
+priv fn provider_response(move result: decide.json.Json, provider: str) -> decide.json.Json fails { decide.fault.Error } {
+    if provider != "cloudflare" && provider != "clef" { return result }
+    if provider != "clef" && !result.has("success") && !result.has("result") && !result.has("errors") { return result }
+    let ok = match result.get("success") {
+        .Some(v) => v is .Bool(true)
+        .None => false
+    }
+    if !ok { fail decide.fault.failure("Cloudflare Workers AI reported failure or a malformed response") }
+    let inner = result.take("result") ?? decide.json.Json.Null
+    if !inner.is_object() { fail decide.fault.failure("Cloudflare Workers AI returned a malformed result") }
+    inner
+}

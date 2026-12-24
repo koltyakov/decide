@@ -1,0 +1,80 @@
+namespace decide.jev
+
+/// Finds asset references as whole tokens. A reference edge that is a letter, digit, `_` or `-`
+/// must not touch another such character, so `photo` does not match in `photography` or `photo-2`.
+pub struct Matcher {
+    /// Longest first, so the leftmost match is also the longest.
+    refs: Vec<str>
+    first: [bool; 256]
+    skip_image_parts: bool
+}
+
+pub fn Matcher.new(refs: [str], skip_image_parts: bool) -> Matcher {
+    let sorted = refs.to_vec()
+    sorted.sort_by { a, b => b.len().cmp(a.len()) }
+    let first: [bool; 256] = [false; 256]
+    for r in sorted { first[r.byte(0).to_u64()] = true }
+    Matcher { refs: move sorted, first, skip_image_parts }
+}
+
+priv fn is_word(c: std.text.Char) -> bool { c == '_' || c == '-' || std.text.is_alphanumeric(c) }
+
+/// The character ending at byte `at`, which must be a boundary past the start.
+priv fn char_before(s: str, at: u64) -> std.text.Char {
+    s.decode_char(s.floor_char_boundary(at - 1)).c
+}
+
+priv fn matches_token(s: str, at: u64, r: str) -> bool {
+    if !s.matches_at(at, r) { return false }
+    if at > 0 && is_word(r.decode_char(0).c) && is_word(char_before(s, at)) { return false }
+    let end = at + r.len()
+    !(end < s.len() && is_word(char_before(r, r.len())) && is_word(s.decode_char(end).c))
+}
+
+/// The leftmost, longest whole-token reference at or after `from`: where it is, and its index.
+pub fn Matcher.next(m: Matcher, s: str, from: u64) -> Option<(u64, u64)> {
+    for i in from..s.len() {
+        if !m.first[s.byte(i).to_u64()] { continue }
+        for r in 0..m.refs.len() {
+            if matches_token(s, i, m.refs[r]) { return .Some((i, r)) }
+        }
+    }
+    .None
+}
+
+/// Removes the references found in `value` from `pending`. Matching always uses every reference,
+/// even ones already found, because only the winning token consumes a reference.
+pub fn Matcher.collect(m: Matcher, value: decide.json.Json, mut pending: Set<str>) {
+    if pending.len() == 0 { return }
+    match value {
+        .Str(s) => {
+            let from: u64 = 0
+            while pending.len() > 0 {
+                let .Some((at, r)) = m.next(s, from) else { return }
+                pending.remove(m.refs[r])
+                from = at + m.refs[r].len()
+            }
+        }
+        .List(items) => for item in items { m.collect(item, mut pending) }
+        .Obj(members) => {
+            if m.skip_image_parts && value.is_str("type", "image_url") { return }
+            for entry in members { m.collect(entry.value, mut pending) }
+        }
+        _ => {}
+    }
+}
+
+/// Visits instructions and criterion values. Option names are keys, not content.
+pub fn each_question_value(questions: decide.json.Json, visit: decide.json.Json -> () fails E) fails E {
+    let .Obj(entries) = questions else { return }
+    for entry in entries {
+        if entry.value.get("instructions") is .Some(v) { visit(v)? }
+        if entry.value.get("criteria") is .Some(c) {
+            if c is .Obj(members) {
+                for m in members { visit(m.value)? }
+            } else {
+                visit(c)?
+            }
+        }
+    }
+}

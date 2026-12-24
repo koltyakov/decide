@@ -1,0 +1,193 @@
+namespace decide.jev
+
+pub const MAX_IMAGE_BYTES: u64 = 16_777_216
+/// Bounds reference scanning and expansion work per request.
+const MAX_ASSETS: u64 = 256
+const MAX_SIDE: u64 = 1568
+const MAX_IMAGE_BASE64: u64 = 22_369_624
+
+pub struct Attachment {
+    pub reference: str
+    pub format: str = ""
+    pub data: Vec<u8>
+}
+
+@derive(Copy)
+pub struct ImageRules {
+    inline: bool = false
+    minimum: u64 = 280
+    min_pixels: u64 = 0
+}
+
+const OPENROUTER_RULES: ImageRules = ImageRules { inline: true, minimum: 256, min_pixels: 78_400 }
+
+priv struct ImageInfo {
+    format: str
+    width: u64
+    height: u64
+}
+
+/// Checks format, dimensions and animation. Pixels are decoded once, during request preparation,
+/// which also applies provider-specific minimum dimensions.
+pub fn load_image(reference: str, move data: Vec<u8>) -> Attachment fails { decide.fault.Error } {
+    let info = image_header(data, 256)?
+    Attachment { reference: reference.clone(), format: info.format.clone(), data: move data }
+}
+
+priv fn is_png(b: [u8]) -> bool { b.len() >= 8 && std.bytes.load_u64_be(b, 0) == 0x89504e470d0a1a0a }
+
+priv fn dimensions(b: [u8]) -> Option<ImageInfo> {
+    if is_png(b) {
+        if b.len() < 33 || std.bytes.load_u32_be(b, 8) != 13 || std.bytes.load_u32_be(b, 12) != 0x49484452 { return .None }
+        return .Some(ImageInfo { format: "png", width: std.bytes.load_u32_be(b, 16).to_u64(), height: std.bytes.load_u32_be(b, 20).to_u64() })
+    }
+    if b.len() < 3 || b[0] != 0xff || b[1] != 0xd8 || b[2] != 0xff { return .None }
+    match try image.jpeg.inspect_header(b, image.Caps { max_pixels: 0xffff_ffff }) {
+        .Ok(h) => .Some(ImageInfo { format: "jpeg", width: h.w.to_u64(), height: h.h.to_u64() })
+        .Err(_) => .None
+    }
+}
+
+/// Validates everything except pixel data.
+priv fn image_header(b: [u8], minimum: u64) -> ImageInfo fails { decide.fault.Error } {
+    if b.len() > MAX_IMAGE_BYTES { fail decide.fault.usage("image exceeds 16 MiB") }
+    let .Some(info) = dimensions(b) else { fail decide.fault.usage("image must be PNG or JPEG") }
+    if info.width < minimum || info.height < minimum || info.width > MAX_SIDE || info.height > MAX_SIDE {
+        fail decide.fault.usage("image dimensions must each be $minimum to 1568 pixels; resize before sending")
+    }
+    if info.format == "png" {
+        // Reject APNG by walking chunk boundaries, not by matching compressed bytes.
+        let pos: u64 = 8
+        while pos + 12 <= b.len() {
+            if std.bytes.load_u32_be(b, pos + 4) == 0x6163544c {
+                fail decide.fault.usage("animated PNG is unsupported; export a still frame")
+            }
+            let size = std.bytes.load_u32_be(b, pos).to_u64()
+            if size > b.len() - pos - 12 { fail decide.fault.usage("invalid PNG chunk") }
+            pos += size + 12
+        }
+    }
+    info
+}
+
+/// Where a PNG's closing chunk ends. Readers ignore bytes after it, but this decoder does not.
+priv fn image_end(b: [u8]) -> u64 {
+    let pos: u64 = 8
+    while is_png(b) && pos + 12 <= b.len() {
+        let end = pos + std.bytes.load_u32_be(b, pos).to_u64() + 12
+        if std.bytes.load_u32_be(b, pos + 4) == 0x49454e44 && end <= b.len() { return end }
+        pos = end
+    }
+    b.len()
+}
+
+/// Applies every image rule, including one full pixel decode.
+priv fn check_image(b: [u8], rules: ImageRules) -> ImageInfo fails { decide.fault.Error } {
+    let info = image_header(b, rules.minimum)?
+    if info.width * info.height < rules.min_pixels {
+        fail decide.fault.usage("OpenRouter Jev images require at least 78,400 pixels in total")
+    }
+    let _ = image.decode(b[..image_end(b)], image.Caps {}) catch {
+        _ => fail decide.fault.usage("image is damaged or incomplete; re-export as PNG or JPEG")
+    }
+    info
+}
+
+priv fn image_format(format: str) -> str { if format == "jpg" { "jpeg" } else { format.clone() } }
+
+/// Standard padded base64, without whitespace and within the image limit.
+priv fn decode_base64(data: str) -> Option<Vec<u8>> {
+    (try std.enc.base64_decode_vec_with(data, .Standard, .Strict)).ok()
+}
+
+priv fn base64_text_ok(data: str) -> bool {
+    data.len() <= MAX_IMAGE_BASE64 && std.bytes.of_str(data).view_of().all { c => c != ' ' && c != '\t' && c != '\r' && c != '\n' }
+}
+
+/// Validates and normalizes the owned assets and attachments, and returns their references. Every
+/// image is decoded exactly once. Asset strings are never read as filesystem paths.
+priv fn bind_assets(mut request: decide.json.Json, mut attachments: Vec<Attachment>, rules: ImageRules) -> Vec<str> fails { decide.fault.Error } {
+    let assets = decide.json.object()
+    if request.take("assets") is .Some(given) {
+        if !given.is_object() || given.len() == 0 { fail decide.fault.usage("assets must be a non-empty object") }
+        assets = move given
+    }
+    if assets.len() + attachments.len() > MAX_ASSETS {
+        fail decide.fault.usage("a request can contain at most $MAX_ASSETS image assets")
+    }
+    let refs: Vec<str> = []
+    let parts: Vec<str> = []
+    for i in 0..attachments.len() {
+        if assets.has(attachments[i].reference) { fail decide.fault.usage("attachment conflicts with an existing asset reference") }
+        // Recheck so callers cannot bypass limits by constructing an Attachment directly.
+        let info = check_image(attachments[i].data, rules)?
+        if !attachments[i].format.is_empty() && image_format(attachments[i].format) != info.format {
+            fail decide.fault.usage("attachment format does not match its image bytes")
+        }
+        let asset = decide.json.object()
+        asset.set("type", decide.json.text("image"))
+        asset.set("format", decide.json.text(info.format))
+        if rules.inline {
+            asset.set("data_base64", .Str(std.enc.base64_str(attachments[i].data, .Standard)))
+        } else {
+            asset.set("part", decide.json.text("image-$i"))
+            parts.push("image-$i")
+        }
+        assets.set(attachments[i].reference, move asset)
+        refs.push(attachments[i].reference.clone())
+        attachments[i].format = info.format.clone()
+    }
+    let bound = decide.json.object()
+    let ref_bytes: u64 = 0
+    for m in move assets.into_members() {
+        let decide.json.Member { key, value } = move m
+        ref_bytes += key.len()
+        if key.trim().is_empty() || key.len() > 1024 || ref_bytes > 65_536 {
+            fail decide.fault.usage("asset references exceed length limits")
+        }
+        if !value.is_object() || !(value.lacks("type") || value.is_str("type", "image")) {
+            fail decide.fault.usage("asset must be an image object")
+        }
+        if value.get("part") is .Some(part) {
+            let at = parts.index_of((part.as_str() ?? "").to_owned()) catch {
+                _ => fail decide.fault.usage("multipart asset has no CLI image attachment; use inline data_base64 in JSON")
+            }
+            let _ = parts.try_remove(at)
+        } else if !refs.contains(key) {
+            value.set("format", .Str(check_inline(value, rules)?))
+            refs.push(key.clone())
+        }
+        bound.append(key, move value)
+    }
+    if bound.len() > 0 { request.set("assets", move bound) }
+    refs
+}
+
+/// Checks one inline asset and returns its normalized format.
+priv fn check_inline(asset: decide.json.Json, rules: ImageRules) -> str fails { decide.fault.Error } {
+    let format = image_format((asset.str_at("format") ?? "").to_owned())
+    let shape = decide.fault.usage("inline image requires png/jpg/jpeg format and standard padded data_base64")
+    let .Some(encoded) = asset.str_at("data_base64") else { fail shape }
+    if (format != "png" && format != "jpeg") || !base64_text_ok(encoded) { fail shape }
+    let .Some(data) = decode_base64(encoded) else { fail decide.fault.usage("invalid image base64") }
+    let info = check_image(data, rules)?
+    if format != info.format { fail decide.fault.usage("inline image format does not match its bytes") }
+    format
+}
+
+/// Encodes the request and its uploads as multipart/form-data.
+priv fn multipart_body(request: [u8], attachments: [Attachment], boundary: str) -> Vec<u8> fails { decide.fault.Error } {
+    let too_big = decide.fault.usage("multipart request exceeds 32 MiB")
+    let out = std.bytes.Bytes.new()
+    out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n")
+    out.push_bytes(request)
+    for i in 0..attachments.len() {
+        if out.len() + attachments[i].data.len() + 1024 > MAX_BYTES { fail too_big }
+        let format = attachments[i].format.clone()
+        out.push_str("\r\n--$boundary\r\nContent-Disposition: form-data; name=\"image-$i\"; filename=\"image.$format\"\r\nContent-Type: image/$format\r\n\r\n")
+        out.push_bytes(attachments[i].data)
+    }
+    out.push_str("\r\n--$boundary--\r\n")
+    if out.len() > MAX_BYTES { fail too_big }
+    out.into_vec()
+}

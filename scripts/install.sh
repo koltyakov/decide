@@ -33,6 +33,8 @@ if [ "$os" = darwin ] && [ "$arch" = amd64 ] && [ "$(sysctl -n sysctl.proc_trans
   arch=arm64
 fi
 asset="decide_${os}_${arch}"
+last_build=''
+if [ "$os-$arch" = darwin-amd64 ]; then last_build='. The last one is in v0.2.3: set DECIDE_VERSION=v0.2.3'; fi
 tmp="$(mktemp -d)"
 staged=''
 cleanup() { rm -rf "$tmp"; if [ -n "$staged" ]; then rm -f "$staged"; fi; }
@@ -48,7 +50,7 @@ valid_version "$version" || fail 'Invalid version'
 base="https://github.com/$repo/releases/download/$version"
 download "$base/checksums.txt" "$tmp/checksums.txt"
 matches="$(awk -v file="$asset" '$2 == file' "$tmp/checksums.txt" | wc -l | tr -d ' ')"
-[ "$matches" = 1 ] || { [ "$matches" = 0 ] && fail "Binary checksum missing for $asset in $version"; fail "Duplicate binary checksum for $asset"; }
+[ "$matches" = 1 ] || { [ "$matches" = 0 ] && fail "decide $version has no build for $os/$arch$last_build"; fail "Duplicate binary checksum for $asset"; }
 expected="$(awk -v file="$asset" '$2 == file {print $1}' "$tmp/checksums.txt")"
 case "$expected" in *[!a-f0-9]*|'') fail 'Invalid binary checksum';; esac
 [ ${#expected} -eq 64 ] || fail 'Invalid binary checksum'

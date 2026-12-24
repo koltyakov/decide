@@ -1,0 +1,38 @@
+namespace decide.json
+
+priv fn round(text: str, style: Style) -> str fails { DecodeError } { decode(text)?.to_text(style) }
+
+test "objects sort and deduplicate keys while numbers keep their text" {
+    assert round(r#"{"b":1.50,"a":12345678901234567890,"b":2e0}"#, Style {})? == r#"{"a":12345678901234567890,"b":2e0}"#
+    assert round(" [1 , {} , [] , null , true ] ", Style {})? == "[1,{},[],null,true]"
+}
+
+test "escaping matches Go's encoder" {
+    assert round(r#""<a>&\u2028\u0001\b\f\u007f/é""#, WIRE)? == "\"\\u003ca\\u003e\\u0026\\u2028\\u0001\\b\\f\u{7f}/é\""
+    assert round(r#""<a>&""#, Style {})? == "\"<a>&\""
+    assert round(r#""\ud800""#, Style {})? == "\"\u{fffd}\""
+}
+
+test "pretty output keeps empty containers on one line" {
+    assert round(r#"{"a":[],"b":{},"c":[1]}"#, Style { pretty: true })? == "{\n  \"a\": [],\n  \"b\": {},\n  \"c\": [\n    1\n  ]\n}"
+}
+
+test "one value only" {
+    assert (try decode("")).err() is .Some(.Invalid)
+    assert (try decode("{")).err() is .Some(.Invalid)
+    assert (try decode("1 2")).err() is .Some(.Trailing)
+    assert (try decode(b"\"\xff\"")).err() is .Some(.NotUtf8)
+}
+
+test "floats print like Go" {
+    assert format_f64(0.9) == "0.9"
+    assert format_f64(1.0) == "1"
+    assert format_f64(0.0) == "0"
+    assert format_f64(0.000001) == "0.000001"
+    assert format_f64(0.0000015) == "0.0000015"
+    assert format_f64(1.5e-7) == "1.5e-7"
+    assert format_f64(123.25) == "123.25"
+    assert format_f64(-2500000.0) == "-2500000"
+    assert format_f64(1e20) == "100000000000000000000"
+    assert format_f64(1e21) == "1e+21"
+}

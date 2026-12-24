@@ -1,0 +1,79 @@
+namespace decide.cli
+
+const ENDPOINT: str = "https://api.example/v1/systemone"
+
+priv layer Machine = { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Tty.Live, std.tasks.PoolTasks }
+
+priv struct Outcome {
+    code: u8
+    message: str
+    out: str
+    calls: u64
+}
+
+/// Runs a command against in-memory files, captured output and a stubbed provider.
+priv fn drive(argv: [str], input: str, status: u16, body: str) -> Outcome needs { std.sys.Clock, std.sys.Random, std.sys.Tty, std.tasks.Tasks } fails { std.Malformed } {
+    let env = std.sys.EnvMap.from([("TYPESAFE_API_KEY", "dummy-key"), ("DECIDE_CREDENTIALS_FILE", "/c.json")])?
+    provide {
+        std.sys.MemFs
+        std.sys.Poll.Test
+        std.sys.Process.Test
+        std.sys.Stdio.Capture
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        http.ClientStubCtrl.on(.Post, .Any, status, body)
+        std.sys.Stdio.Capture.feed_text(input)
+        std.sys.Fs.write("/r.json", b"{\"questions\":{\"a\":{\"type\":\"noul\"}}}".to_vec()) ?? ()
+        let (code, message) = match move try run(argv, env, "test") {
+            .Ok(_) => (0u8, "")
+            .Err(e) => (e.code, e.message)
+        }
+        Outcome { code: code, message: message, out: std.sys.Stdio.Capture.stdout_text()?, calls: http.ClientStubCtrl.request_count() }
+    }
+}
+
+const ANSWER: str = "{\"model\":\"m\",\"answers\":{\"answer\":{\"type\":\"noul\",\"noul\":0.70}}}"
+
+test "a decision prints the native response" {
+    provide { Machine } {
+        let r = drive(["noul", "--instructions", "q", "--state", "s", "--endpoint", ENDPOINT], "", 200, ANSWER)?
+        assert r.message == "" && r.calls == 1
+        assert r.out == "{\"answers\":{\"answer\":{\"noul\":0.70,\"type\":\"noul\"}},\"model\":\"m\"}\n"
+    }
+}
+
+test "a rejected gate still prints its answer" {
+    provide { Machine } {
+        let r = drive(["noul", "--instructions", "q", "--state", "s", "--endpoint", ENDPOINT, "--at-least", "0.8"], "", 200, ANSWER)?
+        assert r.code == decide.fault.REJECTED
+        assert r.out.contains("\"noul\":0.70") && r.out.contains("_decide")
+    }
+}
+
+test "a failed call is sent once and its body is not echoed" {
+    provide { Machine } {
+        let r = drive(["noul", "--instructions", "q", "--state", "s", "--endpoint", ENDPOINT], "", 503, "{\"error\":\"private dummy-key\"}")?
+        assert r.code == decide.fault.REMOTE && r.calls == 1
+        assert r.message.contains("503") && !r.message.contains("private") && !r.message.contains("dummy-key")
+    }
+}
+
+test "dry runs and usage errors never call the provider" {
+    provide { Machine } {
+        let r = drive(["noul", "--instructions", "q", "--state", "@/r.json", "--dry-run"], "", 200, ANSWER)?
+        assert r.code == 0 && r.calls == 0
+        assert r.out.contains("@/r.json") && !r.out.contains("dummy-key")
+        let bad = drive(["bogus"], "", 200, ANSWER)?
+        assert bad.message == "unknown command \"bogus\" for \"decide\"" && bad.code == decide.fault.USAGE
+    }
+}
+
+test "batch rows keep input order and fail on their own" {
+    provide { Machine } {
+        let reply = "{\"answers\":{\"a\":{\"type\":\"noul\",\"noul\":1}}}"
+        let r = drive(["batch", "/r.json", "--jobs", "4", "--endpoint", ENDPOINT], "\"one\"\nbroken\n\"three\"\n", 200, reply)?
+        let rows = [row.clone() for row in r.out.trim().split("\n")]
+        assert r.code == decide.fault.BATCH && r.calls == 2 && rows.len() == 3
+        assert rows[0].contains("\"index\":0") && rows[1].contains("\"ok\":false") && rows[2].contains("\"index\":2")
+    }
+}

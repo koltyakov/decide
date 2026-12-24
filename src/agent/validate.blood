@@ -1,0 +1,89 @@
+/// Checks tool arguments against the advertised schemas, for the keywords those schemas use.
+namespace decide.agent
+
+pub fn matches(schema: decide.json.Json, value: decide.json.Json) -> bool {
+    let .Obj(keywords) = schema else { return true }
+    keywords.all { k => keyword(k.key, k.value, schema, value) }
+}
+
+priv fn keyword(name: str, rule: decide.json.Json, schema: decide.json.Json, value: decide.json.Json) -> bool {
+    match name {
+        "type" => is_type(rule.as_str() ?? "", value)
+        "const" => same(rule, value)
+        "enum" => any_item(rule) { option => same(option, value) }
+        "anyOf" => any_item(rule) { option => matches(option, value) }
+        "oneOf" => {
+            let hits: u64 = 0
+            if rule is .List(options) {
+                for option in options { if matches(option, value) { hits += 1 } }
+            }
+            hits == 1
+        }
+        "not" => !matches(rule, value)
+        "minimum" => match value.as_f64() {
+            .Some(n) => n >= limit(rule)
+            .None => true
+        }
+        "maximum" => match value.as_f64() {
+            .Some(n) => n <= limit(rule)
+            .None => true
+        }
+        "minLength" => match value.as_str() {
+            .Some(s) => s.char_count().to_f64() >= limit(rule)
+            .None => true
+        }
+        "minItems" => !(value is .List(_)) || value.len().to_f64() >= limit(rule)
+        "maxItems" => !(value is .List(_)) || value.len().to_f64() <= limit(rule)
+        "minProperties" => !value.is_object() || value.len().to_f64() >= limit(rule)
+        "maxProperties" => !value.is_object() || value.len().to_f64() <= limit(rule)
+        "items" => {
+            let .List(items) = value else { return true }
+            items.all { item => matches(rule, item) }
+        }
+        "required" => !value.is_object() || !any_item(rule) { key => !value.has((key.as_str() ?? "").to_owned()) }
+        "properties" => {
+            let .Obj(members) = value else { return true }
+            members.all { m =>
+                match rule.get(m.key) {
+                    .Some(s) => matches(s, m.value)
+                    .None => true
+                }
+            }
+        }
+        "additionalProperties" => {
+            let .Obj(members) = value else { return true }
+            members.all { m => is_declared(schema, m.key) || (if rule is .Bool(allowed) { allowed } else { matches(rule, m.value) }) }
+        }
+        _ => true
+    }
+}
+
+priv fn is_declared(schema: decide.json.Json, key: str) -> bool {
+    match schema.get("properties") {
+        .Some(p) => p.has(key)
+        .None => false
+    }
+}
+
+priv fn any_item(list: decide.json.Json, accept: decide.json.Json -> bool) -> bool {
+    let .List(items) = list else { return false }
+    items.any { item => accept(item) }
+}
+
+priv fn limit(rule: decide.json.Json) -> f64 { rule.as_f64() ?? 0.0 }
+
+/// Constants in the schemas are text and booleans.
+priv fn same(a: decide.json.Json, b: decide.json.Json) -> bool {
+    a.encode(decide.json.WIRE).view_of() == b.encode(decide.json.WIRE).view_of()
+}
+
+priv fn is_type(name: str, value: decide.json.Json) -> bool {
+    match value {
+        .Null => name == "null"
+        .Bool(_) => name == "boolean"
+        .Num(_) => name == "number" || (name == "integer" && (value.as_f64() ?? 0.5).fract() == 0.0)
+        .Str(_) => name == "string"
+        .List(_) => name == "array"
+        .Obj(_) => name == "object"
+    }
+}

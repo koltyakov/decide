@@ -1,0 +1,146 @@
+/// Native request validation, provider adapters, encoding and response validation.
+namespace decide.jev
+
+const MAX_BYTES: u64 = 33_554_432
+const MAX_DEPTH: u64 = 64
+
+/// Decodes one JSON value, reporting failures as usage errors.
+pub fn decode(bytes: [u8]) -> decide.json.Json fails { decide.fault.Error } {
+    decide.json.decode(bytes) catch {
+        decide.json.DecodeError.NotUtf8 => fail decide.fault.usage("JSON input must be valid UTF-8")
+        decide.json.DecodeError.Invalid => fail decide.fault.usage("invalid JSON input")
+        decide.json.DecodeError.Trailing => fail decide.fault.usage("input must contain exactly one JSON value")
+    }
+}
+
+/// A request holding the single question `answer`.
+pub fn question(kind: str, move state: decide.json.Json, move instructions: decide.json.Json) -> decide.json.Json {
+    let q = decide.json.object()
+    q.set("type", decide.json.text(kind))
+    q.set("instructions", move instructions)
+    let questions = decide.json.object()
+    questions.set("answer", move q)
+    let request = decide.json.object()
+    request.set("state", move state)
+    request.set("questions", move questions)
+    request
+}
+
+pub fn validate(request: decide.json.Json) fails { decide.fault.Error } {
+    match request.get("state") {
+        .Some(state) => validate_state(state)?
+        .None => validate_state(.Null)?
+    }
+    validate_recipe(request)?
+}
+
+pub fn validate_state(state: decide.json.Json) fails { decide.fault.Error } {
+    if !content(state, false) { fail decide.fault.usage("state must be text, an object, or an array") }
+    validate_tree(state, 0)?
+}
+
+/// Checks everything except state, so a recipe is validated once and reused.
+pub fn validate_recipe(request: decide.json.Json) fails { decide.fault.Error } {
+    if request.get("model") is .Some(model) {
+        if !nonempty(model) { fail decide.fault.usage("model must be a non-empty string") }
+    }
+    let .Some(questions) = request.get("questions") else {
+        fail decide.fault.usage("questions must be a non-empty object")
+    }
+    if !questions.is_object() || questions.len() == 0 {
+        fail decide.fault.usage("questions must be a non-empty object")
+    }
+    if questions is .Obj(members) {
+        for m in members { validate_question(m.key, m.value)? }
+    }
+}
+
+priv fn validate_question(name: str, q: decide.json.Json) fails { decide.fault.Error } {
+    let instructions_ok = match q.get("instructions") {
+        .Some(v) => content(v, true)
+        .None => true
+    }
+    if name.trim().is_empty() || !q.is_object() || !instructions_ok {
+        fail decide.fault.usage("each question requires a name; instructions must be text, object, array, or null")
+    }
+    if q.get("instructions") is .Some(v) { validate_tree(v, 0)? }
+    if q.get("criteria") is .Some(v) { validate_tree(v, 0)? }
+    match q.str_at("type") ?? "" {
+        "noul" => validate_noul(q)?
+        "box" => if q.has("criteria") { fail decide.fault.usage("box does not accept criteria") }
+        "choice" => validate_choice(q)?
+        "score" => validate_score(q)?
+        _ => {
+            let quoted = decide.json.text(name).to_text(decide.json.Style {})
+            fail decide.fault.usage("question $quoted type must be noul, choice, score, or box")
+        }
+    }
+}
+
+priv fn validate_noul(q: decide.json.Json) fails { decide.fault.Error } {
+    if q.lacks("criteria") { return }
+    let .Some(criteria) = q.get("criteria") else { return }
+    let .Obj(members) = criteria else { fail decide.fault.usage("noul criteria must define true and/or false") }
+    for m in members {
+        if (m.key != "true" && m.key != "false") || !content(m.value, true) {
+            fail decide.fault.usage("noul criteria accept true/false text, object, array, or null")
+        }
+    }
+}
+
+priv fn validate_choice(q: decide.json.Json) fails { decide.fault.Error } {
+    let wrong = decide.fault.usage("choice requires 1 to 255 options")
+    let .Some(options) = q.get("criteria") else { fail wrong }
+    let .Obj(members) = options else { fail wrong }
+    if members.len() < 1 || members.len() > 255 { fail wrong }
+    for m in members {
+        if m.key.trim().is_empty() || !content(m.value, true) {
+            fail decide.fault.usage("choice keys must be non-empty; descriptions must be text, object, array, or null")
+        }
+    }
+}
+
+priv fn validate_score(q: decide.json.Json) fails { decide.fault.Error } {
+    let wrong = decide.fault.usage("score requires 1 to 10 ordered levels")
+    let .Some(criteria) = q.get("criteria") else { fail wrong }
+    let .List(items) = criteria else { fail wrong }
+    if items.len() < 1 || items.len() > 10 { fail wrong }
+    for level in items {
+        if !content(level, false) { fail decide.fault.usage("score levels must be text, objects, or arrays") }
+    }
+}
+
+/// The number of ordered score criteria, 0 when they are not an array.
+pub fn levels(q: decide.json.Json) -> u64 {
+    match q.get("criteria") {
+        .Some(c) => if c is .List(items) { items.len() } else { 0 }
+        .None => 0
+    }
+}
+
+pub fn validate_tree(value: decide.json.Json, depth: u64) fails { decide.fault.Error } {
+    if depth > MAX_DEPTH { fail decide.fault.usage("content exceeds 64 nested levels") }
+    match value {
+        .Num(_) => if value.as_f64() is .None {
+            fail decide.fault.usage("JSON numbers must be finite; send large identifiers as strings")
+        }
+        .List(items) => for item in items { validate_tree(item, depth + 1)? }
+        .Obj(members) => for m in members { validate_tree(m.value, depth + 1)? }
+        _ => {}
+    }
+}
+
+pub fn content(v: decide.json.Json, nullable: bool) -> bool {
+    match v {
+        .Str(_) | .Obj(_) | .List(_) => true
+        .Null => nullable
+        _ => false
+    }
+}
+
+pub fn nonempty(v: decide.json.Json) -> bool {
+    match v.as_str() {
+        .Some(s) => !s.trim_view().is_empty()
+        .None => false
+    }
+}

@@ -1,0 +1,241 @@
+namespace decide.cli
+
+/// Every system service a command may use.
+pub bundle World = {
+    std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks, http.Client
+}
+
+const MAX_BYTES: u64 = 33_554_432
+const POLL_NS: u64 = 100_000_000
+/// File type bits of a Unix mode, and the pipe and socket types.
+const TYPE_MASK: u16 = 0xf000
+const PIPE: u16 = 0x1000
+const SOCKET: u16 = 0xc000
+
+/// An open file, or stdin when it has no descriptor of its own.
+pub linear struct Input {
+    fd: Option<std.os.Fd>
+    path: str
+    poller: Option<std.sys.Poller>
+    buf: std.bytes.Bytes
+    at: u64
+    done: bool
+}
+
+pub fn stdin_is_terminal() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) }
+
+/// Opens stdin or a file. Pipes and sockets can stay open without data, so they are polled before
+/// each read; an interrupt then stops a wait that a blocking read would not notice.
+pub fn Input.stdin() -> Input needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
+    let waits = match std.sys.stdin_stat() {
+        .Some(st) => can_idle(st)
+        .None => false
+    }
+    let poller: Option<std.sys.Poller> = .None
+    if waits || stdin_is_terminal() { poller = poll_on(0) }
+    Input { fd: .None, path: "/dev/stdin", poller: move poller, buf: std.bytes.Bytes.new(), at: 0, done: false }
+}
+
+pub fn Input.file(path: str) -> Input needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let waits = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => can_idle(st)
+        .Err(_) => false
+    }
+    let raw = fd.borrow().raw_fd()
+    let poller: Option<std.sys.Poller> = if waits { poll_on(raw) } else { .None }
+    Input { fd: .Some(move fd), path: path.clone(), poller: move poller, buf: std.bytes.Bytes.new(), at: 0, done: false }
+}
+
+priv fn can_idle(st: std.sys.Stat) -> bool {
+    let kind = st.mode & TYPE_MASK
+    kind == PIPE || kind == SOCKET
+}
+
+priv fn poll_on(fd: i32) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    try {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        .Some(move p)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn Input.close(move i: Input) needs { std.sys.Fs, std.sys.Poll } {
+    let Input { fd, poller, .. } = move i
+    if move poller is .Some(p) { std.sys.Poll.close(mut p) ?? () }
+    match move fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f)
+        .None => {}
+    }
+}
+
+/// Reads one more chunk into `buf`; false at the end of input.
+priv fn Input.fill(mut i: Input) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    if i.done { return false }
+    if i.poller is .Some(_) {
+        let ready = false
+        let events: Vec<std.sys.PollEvent> = []
+        while !ready {
+            if std.tasks.scope_cancelled() { fail decide.fault.interrupted() }
+            if std.mem.replace(mut i.poller, .None) is .Some(p) {
+                events.clear()
+                // A failed wait falls through to the read, which reports the real problem.
+                let n = std.sys.Poll.wait(mut p, mut events, .Some(POLL_NS)) ?? 1
+                ready = n > 0
+                i.poller = .Some(move p)
+            }
+        }
+    }
+    if std.tasks.scope_cancelled() { fail decide.fault.interrupted() }
+    let got = try {
+        match i.fd {
+            .Some(f) => std.sys.Fs.read_some(f, mut i.buf)?
+            .None => std.sys.Stdio.read_in(mut i.buf)?
+        }
+    } catch { e => fail decide.fault.io("read", i.path, e) }
+    if got == 0 { i.done = true }
+    got > 0
+}
+
+/// The rest of the input, up to `limit` bytes and part of a chunk more.
+pub fn Input.rest(mut i: Input, limit: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    while i.buf.len() <= limit && i.fill()? {}
+    std.mem.replace(mut i.buf, std.bytes.Bytes.new()).into_vec()
+}
+
+/// The next line without its ending, or `None` at the end. Fails when a line exceeds `limit`.
+pub fn Input.line(mut i: Input, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    let scanned = i.at
+    loop {
+        let end = i.buf.len()
+        let hit: Option<u64> = std.bytes.find_byte_opt(i.buf.view_range(scanned, end), '\n')
+        if hit is .Some(n) {
+            let stop = scanned + n
+            if stop - i.at > limit { fail decide.fault.usage("line exceeds the limit") }
+            let line = trim_cr(i.buf.view_range(i.at, stop))
+            i.at = stop + 1
+            return .Some(move line)
+        }
+        if end - i.at > limit { fail decide.fault.usage("line exceeds the limit") }
+        // Drop consumed lines before reading more, so the buffer holds one partial line.
+        if i.at > 0 {
+            i.buf.consume(i.at)
+            i.at = 0
+        }
+        scanned = i.buf.len()
+        if !i.fill()? {
+            if i.buf.len() == 0 { return .None }
+            let last = trim_cr(i.buf.view_range(0, i.buf.len()))
+            i.buf = std.bytes.Bytes.new()
+            return .Some(move last)
+        }
+    }
+}
+
+priv fn trim_cr(line: [u8]) -> Vec<u8> {
+    let n = line.len()
+    if n > 0 && line[n - 1] == '\r' { line[..n - 1].to_vec() } else { line.to_vec() }
+}
+
+/// Opens an explicit file path, or stdin for `-` and an omitted path.
+pub fn open_input(path: str) -> Input needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    if path.is_empty() || path == "-" {
+        if stdin_is_terminal() { fail decide.fault.usage("provide --state, --state-file, --image, or piped stdin") }
+        return Input.stdin()
+    }
+    Input.file(path) catch { _ => fail decide.fault.usage("cannot open input file") }
+}
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    let input = open_input(path)?
+    defer Input.close(move input)
+    let data = input.rest(MAX_BYTES)?
+    if data.len() > MAX_BYTES { fail decide.fault.usage("input exceeds 32 MiB limit") }
+    data
+}
+
+pub fn decode_state(bytes: [u8], format: str) -> decide.json.Json fails { decide.fault.Error } {
+    if format == "json" { return decide.jev.decode(bytes)? }
+    .Str(std.text.from_utf8_lossy(bytes))
+}
+
+/// The state selected by the `--state` flags.
+pub struct StateInput {
+    literal: Option<str>
+    path: str
+    format: str
+    explicit: bool
+}
+
+pub fn StateInput.of(a: Args) -> StateInput fails { decide.fault.Error } {
+    let format = a.text_or("state-format", "text")
+    if format != "text" && format != "json" { fail decide.fault.usage("--state-format must be text or json") }
+    if a.changed("state") && a.changed("state-file") {
+        fail decide.fault.usage("--state and --state-file are mutually exclusive")
+    }
+    StateInput {
+        literal: if a.changed("state") { .Some(a.text("state")) } else { .None }
+        path: a.text("state-file"), format: move format, explicit: a.changed("state") || a.changed("state-file")
+    }
+}
+
+/// Whether reading this state would consume stdin.
+pub fn StateInput.uses_stdin(s: StateInput) -> bool { s.literal is .None && (s.path.is_empty() || s.path == "-") }
+
+pub fn StateInput.read(s: StateInput) -> decide.json.Json needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    if s.literal is .Some(text) {
+        if text.len() > MAX_BYTES { fail decide.fault.usage("state exceeds 32 MiB") }
+        return decode_state(std.bytes.of_str(text).view_of(), s.format)?
+    }
+    let data = read_file(s.path)?
+    decode_state(data, s.format)?
+}
+
+pub fn image_uses_stdin(images: [str]) -> bool {
+    images.any { value =>
+        match cut(value, "=") {
+            .Some(pair) => pair.1 == "-"
+            .None => false
+        }
+    }
+}
+
+/// Loads `NAME=PATH` images: the attachments, and an object from each name to its reference.
+/// Generated references are random, so state text cannot name an image by accident.
+pub fn load_images(values: [str], enabled: bool, generated: bool) -> (Vec<decide.jev.Attachment>, decide.json.Json) needs { std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { decide.fault.Error } {
+    if values.len() > 0 && !enabled {
+        fail decide.fault.usage("images are experimental; pass --experimental-images to opt in")
+    }
+    let state = decide.json.object()
+    let attachments: Vec<decide.jev.Attachment> = []
+    let used_stdin = false
+    let total: u64 = 0
+    for value in values {
+        let (name, path) = cut(value, "=") ?? ("", "")
+        if name.trim().is_empty() || path.trim().is_empty() {
+            fail decide.fault.usage("image must use NAME=PATH or NAME=-")
+        }
+        if state.has(name) { fail decide.fault.usage("duplicate image name") }
+        let reference = if generated { "decide-image-${decide.jev.random_hex(16)?}" } else { name.clone() }
+        if path == "-" {
+            if stdin_is_terminal() { fail decide.fault.usage("image stdin must be piped PNG/JPEG bytes") }
+            if used_stdin { fail decide.fault.usage("only one image can read stdin") }
+            used_stdin = true
+        }
+        let data = read_image(path)?
+        let loaded = decide.jev.load_image(reference, move data)?
+        total += loaded.data.len()
+        if total > MAX_BYTES { fail decide.fault.usage("image files together exceed 32 MiB") }
+        state.set(name, .Str(move reference))
+        attachments.push(move loaded)
+    }
+    (move attachments, move state)
+}
+
+priv fn read_image(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    let input = open_input(path) catch { _ => fail decide.fault.usage("cannot open image file") }
+    defer Input.close(move input)
+    input.rest(decide.jev.MAX_IMAGE_BYTES) catch {
+        e => fail if e.code == decide.fault.INTERRUPTED { e.clone() } else { decide.fault.usage("cannot read image") }
+    }
+}

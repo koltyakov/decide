@@ -1,0 +1,41 @@
+namespace decide.decision
+
+priv fn gated(questions: str, answers: str, policy: str) -> (str, bool) fails { decide.fault.Error, decide.json.DecodeError } {
+    let q = decide.json.decode(questions)?
+    let policies = parse_policies(std.bytes.of_str(policy).view_of())?
+    validate_policies(policies, q)?
+    let (gate, ok) = apply(policies[0], q, decide.json.decode("{\"answers\":$answers}")?)?
+    (gate.to_text(decide.json.WIRE), ok)
+}
+
+priv fn refused(questions: str, answers: str, policy: str) -> bool {
+    let outcome: Option<(str, bool)> = try gated(questions, answers, policy)
+    outcome is .None
+}
+
+const NOUL: str = "{\"a\":{\"type\":\"noul\"}}"
+const CHOICE: str = "{\"a\":{\"type\":\"choice\",\"criteria\":{\"x\":null,\"y\":null}}}"
+
+test "thresholds are inclusive" {
+    assert gated(NOUL, "{\"a\":{\"noul\":0.8}}", "{\"atLeast\":0.8}")?.1
+    assert !gated(NOUL, "{\"a\":{\"noul\":0.79}}", "{\"atLeast\":0.8}")?.1
+    assert gated(CHOICE, "{\"a\":{\"choice\":\"y\"}}", "{\"is\":[\"x\",\"y\"]}")?.1
+}
+
+test "missing confidence fails even a zero threshold" {
+    assert !gated(CHOICE, "{\"a\":{\"choice\":\"x\"}}", "{\"minConfidence\":0}")?.1
+    assert !gated(CHOICE, "{\"a\":{\"choice\":\"x\",\"confidence\":2}}", "{\"minConfidence\":0}")?.1
+    assert gated(CHOICE, "{\"a\":{\"choice\":\"x\",\"confidence\":0}}", "{\"minConfidence\":0}")?.1
+}
+
+test "a gate needs an unambiguous, declared target" {
+    let two = "{\"a\":{\"type\":\"noul\"},\"b\":{\"type\":\"noul\"}}"
+    let answers = "{\"a\":{\"noul\":1},\"b\":{\"noul\":0}}"
+    assert refused(two, answers, "{\"atLeast\":0.5}")
+    assert !gated(two, answers, "{\"answer\":\"b\",\"atLeast\":0.5}")?.1
+    assert refused(CHOICE, "{}", "{\"is\":\"z\"}")
+    assert refused(CHOICE, "{}", "{\"atLeast\":0.5}")
+    for policy in ["{}", "[]", "{\"atleast\":1}", "{\"atLeast\":null}", "{\"atLeast\":2}"] {
+        assert refused(NOUL, "{}", policy)
+    }
+}

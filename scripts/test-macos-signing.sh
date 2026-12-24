@@ -2,7 +2,7 @@
 # Offline exercise of the actual signer. No keychain, credentials or Apple calls.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-project=$(awk -F/ '/^module / {print $NF}' go.mod)
+project=$(sed -n 's/^ *name: "\([a-z-]*\)"$/\1/p' package.blood)
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 mkdir "$temp/bin" "$temp/darwin" "$temp/work"
@@ -13,7 +13,7 @@ case "${0##*/}" in
   uname) echo Darwin ;;
   base64) cat ;;
   curl) exit 1 ;;
-  lipo) if [[ $2 == *_amd64 ]]; then echo x86_64; else echo arm64; fi ;;
+  lipo) echo arm64 ;;
   security)
     case "$1" in
       list-keychains)
@@ -36,8 +36,7 @@ case "${0##*/}" in
         echo "TeamIdentifier=$APPLE_TEAM_ID"
         echo 'CodeDirectory v=20500 flags=0x10000(runtime)'
         echo 'Timestamp=now'
-        if [[ $file == *_arm64 ]]; then printf 'CDHash=%040d\n' 1
-        else printf 'CDHash=%040d\n' 2; fi ;;
+        printf 'CDHash=%040d\n' 1 ;;
     esac ;;
   xcrun)
     [[ $1 == notarytool ]]
@@ -60,7 +59,8 @@ for fault in password auth check failed-submit submitted; do
   export fault
   mode=submit
   if [[ $fault == check || $fault == auth ]]; then mode=check; fi
-  for arch in arm64 amd64; do printf original > "$temp/darwin/${project}_darwin_$arch"; done
+  file="$temp/darwin/${project}_darwin_arm64"
+  printf original > "$file"
   : > "$events"
   : > "$GITHUB_OUTPUT"
   status=0
@@ -74,17 +74,14 @@ for fault in password auth check failed-submit submitted; do
   if [[ $mode == check ]]; then [[ $(cat "$events") == $'history\nrestored\ncleanup' ]]; fi
   if [[ $fault == submitted ]]; then
     [[ $(cat "$events") == $'submit\nrestored\ncleanup' ]]
-    grep -Eq '^code_hashes=[0-9a-f]{40},[0-9a-f]{40}$' "$GITHUB_OUTPUT"
+    grep -Eq '^code_hash=[0-9a-f]{40}$' "$GITHUB_OUTPUT"
     grep -Eq '^archive_sha256=[0-9a-f]{64}$' "$GITHUB_OUTPUT"
     grep -Fxq 'submission_id=11111111-1111-1111-1111-111111111111' "$GITHUB_OUTPUT"
-    for arch in arm64 amd64; do
-      file="$temp/darwin/${project}_darwin_$arch"
-      [[ $(cat "$file") == originalsigned ]]
-      grep -Fxq "$arch=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" "$GITHUB_OUTPUT"
-    done
+    [[ $(cat "$file") == originalsigned ]]
+    grep -Fxq "arm64=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" "$GITHUB_OUTPUT"
   else
     [[ ! -s $GITHUB_OUTPUT ]]
-    for file in "$temp"/darwin/*; do [[ $(cat "$file") == original ]]; done
+    [[ $(cat "$file") == original ]]
   fi
   echo "PASS: $fault"
 done

@@ -1,0 +1,285 @@
+/// Turns provider answers into workflow results and explicit gates.
+namespace decide.decision
+
+/// Bounds the number of gates evaluated for one response.
+pub const MAX_POLICIES: u64 = 64
+
+/// Local acceptance rules for one answer. Every rule given must pass.
+pub struct Policy {
+    pub answer: str = ""
+    pub at_least: Option<f64> = .None
+    pub at_most: Option<f64> = .None
+    /// One or more declared Choice keys.
+    pub is_any: Option<Vec<str>> = .None
+    pub min_confidence: Option<f64> = .None
+}
+
+pub fn Policy.active(p: Policy) -> bool {
+    p.at_least is .Some(_) || p.at_most is .Some(_) || p.is_any is .Some(_) || p.min_confidence is .Some(_)
+}
+
+pub fn any_active(policies: [Policy]) -> bool { policies.any { p => p.active() } }
+
+pub fn Policy.to_json(p: Policy) -> decide.json.Json {
+    let out = decide.json.object()
+    if !p.answer.is_empty() { out.append("answer", decide.json.text(p.answer)) }
+    if p.at_least is .Some(n) { out.append("atLeast", decide.json.number(n)) }
+    if p.at_most is .Some(n) { out.append("atMost", decide.json.number(n)) }
+    if p.is_any is .Some(keys) {
+        out.append("is", if keys.len() == 1 { decide.json.text(keys[0]) } else { decide.json.texts(keys) })
+    }
+    if p.min_confidence is .Some(n) { out.append("minConfidence", decide.json.number(n)) }
+    out
+}
+
+/// Strictly reads a policy object or a non-empty array of them. Unknown members are rejected, so
+/// a misspelled rule cannot silently disable a gate.
+pub fn parse_policies(bytes: [u8]) -> Vec<Policy> fails { decide.fault.Error } {
+    let value = decide.json.decode(bytes) catch { _ => fail malformed() }
+    policies_from(value)?
+}
+
+priv fn malformed() -> decide.fault.Error {
+    decide.fault.usage("policy must be an object, or an array of objects, with answer, atLeast, atMost, is, and minConfidence")
+}
+
+pub fn policies_from(value: decide.json.Json) -> Vec<Policy> fails { decide.fault.Error } {
+    let out: Vec<Policy> = []
+    match value {
+        .Obj(_) => out.push(policy_from(value)?)
+        .List(items) => {
+            for item in items { out.push(policy_from(item)?) }
+            if items.is_empty() { fail decide.fault.usage("policy array must not be empty") }
+        }
+        _ => fail malformed()
+    }
+    if !out.all({ p => p.active() }) { fail decide.fault.usage("each policy needs at least one rule") }
+    out
+}
+
+priv fn policy_from(value: decide.json.Json) -> Policy fails { decide.fault.Error } {
+    let .Obj(members) = value else { fail malformed() }
+    let p = Policy {}
+    for m in members {
+        match m.key {
+            "answer" | "atLeast" | "atMost" | "is" | "minConfidence" => if m.value.is_null() {
+                fail decide.fault.usage("policy member ${m.key} cannot be null")
+            }
+            _ => fail malformed()
+        }
+        match m.key {
+            "answer" => p.answer = text_of(m.value)?
+            "atLeast" => p.at_least = .Some(number_of(m.value)?)
+            "atMost" => p.at_most = .Some(number_of(m.value)?)
+            "minConfidence" => p.min_confidence = .Some(number_of(m.value)?)
+            _ => {
+                let keys: Vec<str> = []
+                if m.value is .List(items) {
+                    for item in items { keys.push(text_of(item)?) }
+                } else {
+                    keys.push(text_of(m.value)?)
+                }
+                p.is_any = .Some(move keys)
+            }
+        }
+    }
+    p
+}
+
+priv fn text_of(v: decide.json.Json) -> str fails { decide.fault.Error } {
+    let .Some(s) = v.as_str() else { fail malformed() }
+    s.to_owned()
+}
+
+priv fn number_of(v: decide.json.Json) -> f64 fails { decide.fault.Error } {
+    let .Some(n) = v.as_f64() else { fail malformed() }
+    n
+}
+
+/// The selected question's name. It never guesses which answer matters in a recipe with several.
+pub fn select(questions: decide.json.Json, name: str) -> str fails { decide.fault.Error } {
+    if questions is .Obj(members) {
+        if name.is_empty() && members.len() == 1 { return members[0].key.clone() }
+    }
+    if !questions.has(name) {
+        fail decide.fault.usage("select a question with --answer; multi-question recipes have no implicit primary answer")
+    }
+    name.clone()
+}
+
+priv fn kind_of(questions: decide.json.Json, name: str) -> str {
+    match questions.get(name) {
+        .Some(q) => (q.str_at("type") ?? "").to_owned()
+        .None => ""
+    }
+}
+
+pub fn validate_policies(policies: [Policy], questions: decide.json.Json) fails { decide.fault.Error } {
+    if policies.len() > MAX_POLICIES { fail decide.fault.usage("at most 64 policies can gate one request") }
+    for p in policies {
+        if policies.len() > 1 && !p.active() { fail decide.fault.usage("each policy in a list needs at least one rule") }
+        validate_policy(p, questions)?
+    }
+}
+
+priv fn validate_policy(p: Policy, questions: decide.json.Json) fails { decide.fault.Error } {
+    if !p.active() && p.answer.is_empty() { return }
+    let name = select(questions, p.answer)?
+    let kind = kind_of(questions, name)
+    let max: f64 = 1.0
+    if questions.get(name) is .Some(q) {
+        if kind == "score" { max = (decide.jev.levels(q) - 1).to_f64() }
+    }
+    if p.at_least is .Some(n) { check_bound("--at-least", n, kind, max)? }
+    if p.at_most is .Some(n) { check_bound("--at-most", n, kind, max)? }
+    if p.at_least is .Some(low) {
+        if p.at_most is .Some(high) {
+            if low > high { fail decide.fault.usage("--at-least must not exceed --at-most") }
+        }
+    }
+    if p.is_any is .Some(keys) {
+        if kind != "choice" { fail decide.fault.usage("--is applies only to choice answers") }
+        if keys.is_empty() { fail decide.fault.usage("--is must name at least one declared classification option") }
+        for key in keys {
+            if !declares(questions, name, key) { fail decide.fault.usage("--is must name a declared classification option") }
+        }
+    }
+    if p.min_confidence is .Some(n) {
+        if kind == "noul" { fail decide.fault.usage("noul returns a probability, not confidence; use --at-least") }
+        if !(n >= 0.0 && n <= 1.0) { fail decide.fault.usage("--min-confidence must be between 0 and 1") }
+    }
+}
+
+priv fn declares(questions: decide.json.Json, name: str, key: str) -> bool {
+    let .Some(q) = questions.get(name) else { return false }
+    let .Some(options) = q.get("criteria") else { return false }
+    options.has(key)
+}
+
+priv fn check_bound(flag: str, n: f64, kind: str, max: f64) fails { decide.fault.Error } {
+    if kind != "noul" && kind != "score" { fail decide.fault.usage("$flag applies only to noul and score answers") }
+    // Comparisons with NaN are false, so it is rejected here as well.
+    if !(n >= 0.0 && n <= max) { fail decide.fault.usage("$flag must be within the answer's probability or score range") }
+}
+
+/// Execution, or an offline preview. A summary omits inline image bytes.
+@derive(Copy, Eq)
+pub enum Mode { Execute, Preview, Summary }
+
+pub struct Evaluation {
+    pub response: decide.json.Json
+    pub raw: decide.json.Json = decide.json.Json.Null
+    pub rejected: bool = false
+}
+
+/// The single CLI and MCP workflow, including offline preflight and gating.
+pub fn evaluate(client: decide.jev.Client, move request: decide.json.Json, move options: decide.jev.Options, policies: [Policy], mode: Mode) -> Evaluation needs { std.sys.Fs, std.sys.Random, http.Client } fails { decide.fault.Error } {
+    let resolved = client.resolve(move options)?
+    let prepared = decide.jev.prepare(move request, move resolved, client.env)?
+    run(client, prepared, policies, mode)?
+}
+
+/// Validates policies, then previews or executes a prepared request once.
+pub fn run(client: decide.jev.Client, prepared: decide.jev.Prepared, policies: [Policy], mode: Mode) -> Evaluation needs { std.sys.Fs, http.Client } fails { decide.fault.Error } {
+    validate_policies(policies, prepared.questions)?
+    if mode != .Execute {
+        let preview = prepared.preview(mode == .Summary)
+        if policies.len() > 1 {
+            preview.set("policies", policies_json(policies))
+        } else {
+            preview.set("policy", if policies.len() == 1 { policies[0].to_json() } else { decide.json.object() })
+        }
+        return Evaluation { response: move preview }
+    }
+    let raw = client.execute(prepared)?
+    let gates = decide.json.list()
+    let count: u64 = 0
+    let rejected = false
+    for p in policies {
+        if !p.active() { continue }
+        let (gate, passed) = apply(p, prepared.questions, raw)?
+        gates.push(move gate)
+        count += 1
+        if !passed { rejected = true }
+    }
+    let response = raw.clone()
+    if count > 0 {
+        let meta = decide.json.object()
+        if count == 1 {
+            if gates is .List(items) { meta.set("gate", items[0].clone()) }
+            for p in policies { if p.active() { meta.set("policy", p.to_json()) } }
+        } else {
+            meta.set("gates", move gates)
+            meta.set("policies", policies_json(policies))
+            meta.set("passed", .Bool(!rejected))
+        }
+        response.set("_decide", move meta)
+    }
+    Evaluation { response: move response, raw: move raw, rejected }
+}
+
+priv fn policies_json(policies: [Policy]) -> decide.json.Json {
+    let out = decide.json.list()
+    for p in policies { if p.active() { out.push(p.to_json()) } }
+    out
+}
+
+priv struct Checks {
+    rows: decide.json.Json
+    passed: bool
+}
+
+priv fn Checks.add(mut c: Checks, rule: str, passed: bool, reason: str) {
+    let row = decide.json.object()
+    row.append("rule", decide.json.text(rule))
+    row.append("passed", .Bool(passed))
+    if !reason.is_empty() { row.append("reason", decide.json.text(reason)) }
+    c.rows.push(move row)
+    if !passed { c.passed = false }
+}
+
+priv fn number_at(answer: decide.json.Json, key: str) -> Option<f64> {
+    match answer.get(key) {
+        .Some(v) => v.as_f64()
+        .None => .None
+    }
+}
+
+/// Applies one policy to a validated response: the gate record, and whether it passed.
+priv fn apply(p: Policy, questions: decide.json.Json, raw: decide.json.Json) -> (decide.json.Json, bool) fails { decide.fault.Error } {
+    let name = select(questions, p.answer)?
+    let kind = kind_of(questions, name)
+    let answer = answer_of(raw, name)
+    let checks = Checks { rows: decide.json.list(), passed: true }
+    let value = number_at(answer, kind)
+    if p.at_least is .Some(limit) { checks.add("atLeast", (value ?? -1.0) >= limit, "") }
+    if p.at_most is .Some(limit) { checks.add("atMost", (value ?? limit + 1.0) <= limit, "") }
+    if p.is_any is .Some(keys) {
+        let chosen = (answer.str_at(kind) ?? "").to_owned()
+        checks.add("is", keys.contains(chosen), "")
+    }
+    if p.min_confidence is .Some(limit) {
+        // Missing or invalid confidence fails the gate, even at a zero threshold.
+        let n = number_at(answer, "confidence") ?? -1.0
+        let known = n >= 0.0 && n <= 1.0
+        checks.add("minConfidence", known && n >= limit, if known { "" } else { "confidence_unavailable" })
+    }
+    let passed = checks.passed
+    let Checks { rows, .. } = move checks
+    let gate = decide.json.object()
+    gate.append("answer", decide.json.text(name))
+    gate.append("passed", .Bool(passed))
+    gate.append("checks", move rows)
+    (move gate, passed)
+}
+
+priv fn answer_of(raw: decide.json.Json, name: str) -> decide.json.Json {
+    let .Some(answers) = raw.get("answers") else { return .Null }
+    (answers.get(name) ?? decide.json.Json.Null).to_owned()
+}
+
+/// One answer's native value, for value output.
+pub fn value_of(raw: decide.json.Json, questions: decide.json.Json, name: str) -> decide.json.Json {
+    let answer = answer_of(raw, name)
+    (answer.get(kind_of(questions, name)) ?? decide.json.Json.Null).to_owned()
+}

@@ -1,0 +1,538 @@
+/// The command table, flag parsing and help, matching the Go build's command line.
+namespace decide.cli
+
+@derive(Copy, Eq)
+pub enum Kind { Text, Bool, Number, Int, Duration, List }
+
+pub struct Flag {
+    name: str
+    short: str = ""
+    kind: Kind = .Text
+    usage: str
+    /// Shown in help; the parsed value stays unset.
+    default: str = ""
+}
+
+pub struct Command {
+    /// The words that select it, empty for the root command.
+    path: str
+    use_line: str
+    short: str
+    long: str = ""
+    flags: Vec<Flag> = []
+    /// False for a command that only groups others.
+    runnable: bool = true
+}
+
+priv fn flag(name: str, kind: Kind, usage: str, default: str) -> Flag {
+    Flag { name: name.clone(), kind, usage: usage.clone(), default: default.clone() }
+}
+
+priv fn command(path: str, use_line: str, short: str, move flags: Vec<Flag>) -> Command {
+    Command { path: path.clone(), use_line: use_line.clone(), short: short.clone(), flags: move flags }
+}
+
+priv fn global_flags() -> Vec<Flag> {
+    [
+        flag("provider", .Text, "API provider; overrides DECIDE_PROVIDER, saved default, then official", "")
+        flag("model", .Text, "override provider or request model", "")
+        flag("endpoint", .Text, "trusted HTTPS endpoint; HTTP allowed only on loopback", "")
+        flag("credentials", .Text, "credential file; default DECIDE_CREDENTIALS_FILE or XDG config path", "")
+        flag("timeout", .Duration, "API request timeout", "1m0s")
+        flag("pretty", .Bool, "indent JSON output", "")
+        flag("experimental-images", .Bool, "opt in to experimental TypeSafe images and box questions", "")
+        flag("long-context", .Bool, "opt in to TypeSafe experimental long context", "")
+        flag("compression", .Text, "request compression: none, gzip, x-gzip, or zstd; official/custom only", "none")
+    ]
+}
+
+priv fn state_flags() -> Vec<Flag> {
+    [
+        flag("state", .Text, "literal state; never interpreted as a file path", "")
+        flag("state-file", .Text, "state file or - for stdin; omitted reads stdin unless images supply the state", "")
+        flag("state-format", .Text, "state encoding: text or json", "text")
+    ]
+}
+
+priv fn execution_flags() -> Vec<Flag> {
+    [
+        flag("output", .Text, "json for workflow results, value for one answer, raw for the API response", "json")
+        flag("dry-run", .Bool, "validate and show the request without credentials or an API call", "")
+        flag("preview-images", .Text, "dry-run image data: full, or summary to replace inline bytes with their size", "full")
+        flag("answer", .Text, "named question to select for value output and gates; optional for a single question", "")
+        flag("at-least", .Number, "accept only when the probability or score reaches this threshold", "")
+        flag("at-most", .Number, "accept only when the probability or score does not exceed this threshold", "")
+        flag("is", .List, "accept only this declared classification key; repeat to accept any of several", "")
+        flag("min-confidence", .Number, "require this confidence; missing confidence fails the gate", "")
+        flag("policy", .Text, "literal JSON policy or non-empty array; each policy needs a rule and all must pass; replaces the rule flags", "")
+    ]
+}
+
+priv fn question_command(kind: str, short: str) -> Command {
+    let flags = state_flags()
+    flags.append_move(execution_flags())
+    flags.push(flag("instructions", .Text, "the question or instructions, using Jev's native field name", ""))
+    flags.push(flag("instructions-file", .Text, "read instructions from a file or - for stdin", ""))
+    flags.push(flag("instructions-format", .Text, "instructions encoding: text or json", "text"))
+    flags.push(flag("criteria", .Text, "native JSON criteria: choice object, score array, or optional noul true/false object", ""))
+    flags.push(flag("criteria-file", .Text, "read native JSON criteria from a file", ""))
+    flags.push(flag("image", .List, "NAME=PATH or NAME=- for a PNG/JPEG; repeat for multiple images", ""))
+    command(kind, kind, short, move flags)
+}
+
+/// Every command, sorted by path as help lists them.
+pub fn commands() -> Vec<Command> {
+    let batch = execution_flags()
+    batch.push(flag("states", .Text, "JSONL states file or - for stdin; each line is a native state value", "-"))
+    batch.push(flag("jobs", .Int, "maximum records in flight, 1 to 16; output stays in input order", "1"))
+    batch.push(flag("from-index", .Int, "skip records before this zero-based index, to resume a batch", ""))
+    batch.push(flag("only-failed", .Text, "prior batch JSONL output file; rerun indices whose last result failed and report indices missing from --states", ""))
+    let systemone = state_flags()
+    systemone.append_move(execution_flags())
+    systemone.push(flag("image", .List, "REFERENCE=PATH or REFERENCE=-, matching a reference in the recipe", ""))
+    let install = "Install agent integration globally or with --project DIR"
+    let project = "project directory; omitted installs globally"
+    [
+        Command {
+            path: "", use_line: "", short: "Typed model decisions for agent workflows"
+            flags: [Flag { name: "version", short: "v", kind: .Bool, usage: "version for decide" }]
+        }
+        command("batch", "batch RECIPE", "Evaluate a reusable System One recipe over JSONL states", move batch)
+        question_command("box", "Locate a target in an image, experimental")
+        command("capabilities", "capabilities", "Inspect effective provider/model capabilities and process permissions offline", [])
+        question_command("choice", "Select one key from criteria")
+        Command {
+            path: "help", use_line: "help [command]", short: "Help about any command"
+            long: "Help provides help for any command in the application.\nSimply type decide help [path to command] for full details."
+        }
+        command("install-mcp", "install-mcp CLIENT", install, [flag("project", .Text, project, "")])
+        command("install-self", "install-self", "Install this executable to the per-user location used by the release installers", [
+            flag("refresh-skills", .Bool, "also update existing global decide-managed skills; never creates new ones", "")
+        ])
+        command("install-skill", "install-skill CLIENT | --refresh", install, [
+            flag("project", .Text, project, "")
+            flag("refresh", .Bool, "update existing decide-managed skills for every client after an upgrade; never creates new ones", "")
+        ])
+        command("mcp", "mcp", "Serve decision tools over MCP stdio", [])
+        command("models", "models", "List the selected provider's native model catalog", [])
+        question_command("noul", "Evaluate a yes/no statement as a probability")
+        Command {
+            path: "providers", use_line: "providers"
+            short: "Connect API providers, select a default, and inspect connection status", runnable: false
+        }
+        command("providers connect", "providers connect PROVIDER", "Validate a provider connection before saving its settings and key", [
+            flag("key-stdin", .Bool, "read a replacement API key from stdin; required to change a saved key's endpoint", "")
+        ])
+        command("providers disconnect", "providers disconnect [PROVIDER]", "Remove saved settings and key; does not revoke remote credentials or unset environment variables", [])
+        command("providers list", "providers list", "Check which providers have a saved key and which have a usable key for their endpoint, offline", [])
+        command("providers status", "providers status [PROVIDER]", "Inspect connection settings, capabilities, and key source, never the key", [])
+        command("providers test", "providers test [PROVIDER]", "Verify the connection; official/DigitalOcean use model discovery, others a small billable request", [])
+        command("providers use", "providers use PROVIDER", "Save the default provider without sending a request", [])
+        question_command("score", "Score against ordered criteria")
+        command("systemone", "systemone REQUEST|-", "Call System One with a native request, optionally replacing state", move systemone)
+        command("version", "version", "Print the version, platform, and executable checksum", [
+            flag("json", .Bool, "print JSON with platform and the executable's SHA-256", "")
+        ])
+    ]
+}
+
+/// The command's last word, and its parent's path.
+priv fn leaf(path: str) -> (str, str) {
+    match try path.rfind(" ") {
+        .Ok(at) => (path[at + 1..].clone(), path[..at].clone())
+        .Err(_) => (path.clone(), "")
+    }
+}
+
+priv fn full_name(path: str) -> str { if path.is_empty() { "decide" } else { "decide $path" } }
+
+priv fn is_child(c: Command, parent: str) -> bool {
+    if c.path.is_empty() { return false }
+    let (_, up) = leaf(c.path)
+    up == parent
+}
+
+priv fn find_flag(command_flags: [Flag], globals: [Flag], name: str) -> Option<view Flag> {
+    for i in 0..command_flags.len() { if command_flags[i].name == name { return .Some(command_flags[i]) } }
+    for i in 0..globals.len() { if globals[i].name == name { return .Some(globals[i]) } }
+    .None
+}
+
+/// A parsed command line.
+pub struct Args {
+    /// Index into `commands()`.
+    pub command: u64
+    values: Map<str, Vec<str>>
+    pub rest: Vec<str>
+}
+
+pub fn Args.changed(a: Args, name: str) -> bool { a.values.contains_str(name) }
+
+/// The last value given, or empty text.
+pub fn Args.text(a: Args, name: str) -> str { a.text_or(name, "") }
+
+pub fn Args.text_or(a: Args, name: str, default: str) -> str {
+    match a.values.get_view_str(name) {
+        .Some(v) => v[v.len() - 1].clone()
+        .None => default.clone()
+    }
+}
+
+pub fn Args.list(a: Args, name: str) -> Vec<str> { a.values.lookup_str(name) ?? [] }
+pub fn Args.on(a: Args, name: str) -> bool { parse_bool(a.text_or(name, "false")) ?? false }
+pub fn Args.number(a: Args, name: str) -> Option<f64> { if a.changed(name) { parse_number(a.text(name)) } else { .None } }
+pub fn Args.int(a: Args, name: str, default: i64) -> i64 { if a.changed(name) { parse_int(a.text(name)) ?? default } else { default } }
+pub fn Args.duration_ns(a: Args, name: str, default: i64) -> i64 { if a.changed(name) { parse_duration(a.text(name)) ?? default } else { default } }
+
+/// Index of the first command word in `args`, skipping flags and the values they take. A flag not
+/// known at this level is taken to have a value, except for the very last word.
+priv fn command_word(args: [str], known: [Flag]) -> Option<u64> {
+    let i: u64 = 0
+    while i < args.len() {
+        let s = args[i].clone()
+        i += 1
+        if s == "--" { return .None }
+        let long = s.starts_with("--")
+        if (long || (s.starts_with("-") && s.len() == 2)) && !s.contains("=") {
+            let takes_value = true
+            for f in known {
+                if f.kind is .Bool && ((long && f.name == s[2..]) || (!long && !f.short.is_empty() && f.short == s[1..])) { takes_value = false }
+            }
+            if takes_value {
+                if args.len() - i <= 1 { return .None }
+                i += 1
+            }
+            continue
+        }
+        if !s.is_empty() && !s.starts_with("-") { return .Some(i - 1) }
+    }
+    .None
+}
+
+/// Follows command words from the root and removes them from `words`.
+priv fn resolve(mut words: Vec<str>, table: [Command]) -> u64 {
+    let at: u64 = 0
+    loop {
+        let known = global_flags()
+        // Cobra adds the root's version flag only after it has found the command.
+        if at > 0 { known.append_cloned(table[at].flags) }
+        let .Some(i) = command_word(words, known) else { break }
+        let want = if table[at].path.is_empty() { words[i].clone() } else { "${table[at].path} ${words[i]}" }
+        let .Some(next) = table.find_index({ c => !c.path.is_empty() && c.path == want }) else { break }
+        let _ = words.try_remove(i)
+        at = next
+    }
+    at
+}
+
+/// The command named by `words`, for `decide help`.
+pub fn named(words: [str], table: [Command]) -> u64 {
+    let copy = words.to_vec()
+    resolve(mut copy, table)
+}
+
+/// The command's own flags, help included, sorted by name.
+priv fn own_flags(c: Command) -> Vec<Flag> {
+    let (name, _) = leaf(c.path)
+    let out = c.flags.clone()
+    let subject = if name.is_empty() { "decide" } else { name }
+    out.push(Flag { name: "help", short: "h", kind: .Bool, usage: "help for $subject" })
+    if c.path.is_empty() { out.append_move(global_flags()) }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Splits `name=value`.
+pub fn cut(s: str, sep: str) -> Option<(str, str)> {
+    match try s.find(sep) {
+        .Ok(at) => .Some((s[..at].clone(), s[at + sep.len()..].clone()))
+        .Err(_) => .None
+    }
+}
+
+priv fn store(mut a: Args, f: Flag, value: str) fails { decide.fault.Error } {
+    let need = match f.kind {
+        .Bool => if parse_bool(value) is .None { "true or false" } else { "" }
+        .Number => if parse_number(value) is .None { "a number" } else { "" }
+        .Int => if parse_int(value) is .None { "an integer" } else { "" }
+        .Duration => if parse_duration(value) is .None { "a duration like \"30s\" or \"5m\"" } else { "" }
+        _ => ""
+    }
+    if !need.is_empty() {
+        let shown = if f.short.is_empty() { "--${f.name}" } else { "-${f.short}, --${f.name}" }
+        let quoted = decide.json.text(value).to_text(decide.json.Style {})
+        fail decide.fault.usage("invalid argument $quoted for \"$shown\" flag: must be $need")
+    }
+    a.values.push_entry(f.name.clone(), value.clone())
+}
+
+pub fn parse(argv: [str], table: [Command]) -> Args fails { decide.fault.Error } {
+    let words = argv.to_vec()
+    let at = resolve(mut words, table)
+    let own = own_flags(table[at])
+    let globals = global_flags()
+    let args = Args { command: at, values: Map.new(), rest: [] }
+    let i: u64 = 0
+    while i < words.len() {
+        let s = words[i].clone()
+        i += 1
+        if s == "--" {
+            while i < words.len() {
+                args.rest.push(words[i].clone())
+                i += 1
+            }
+            break
+        }
+        if s.len() < 2 || !s.starts_with("-") {
+            args.rest.push(move s)
+            continue
+        }
+        if !s.starts_with("--") {
+            parse_short(mut args, own, s)?
+            continue
+        }
+        let body = s[2..].clone()
+        if body.starts_with("-") || body.starts_with("=") { fail decide.fault.usage("bad flag syntax: $s") }
+        let (name, value) = cut(body, "=") ?? (body.clone(), "")
+        let .Some(f) = find_flag(own, globals, name) else { fail decide.fault.usage("unknown flag: --$name") }
+        if !body.contains("=") {
+            if f.kind is .Bool {
+                value = "true"
+            } else {
+                if i >= words.len() { fail decide.fault.usage("flag needs an argument: --$name") }
+                value = words[i].clone()
+                i += 1
+            }
+        }
+        store(mut args, f, value)?
+    }
+    args
+}
+
+/// Reads a cluster such as `-h`. Every short flag is a switch.
+priv fn parse_short(mut args: Args, own: [Flag], s: str) fails { decide.fault.Error } {
+    let i: u64 = 1
+    while i < s.len() {
+        let end = i + s.decode_char(i).len
+        let name = s[i..end].clone()
+        let found = own.find_index({ f => f.short == name })
+        let .Some(at) = found else { fail decide.fault.usage("unknown shorthand flag: '$name' in -${s[i..].clone()}") }
+        if end + 1 < s.len() && s.byte(end) == '=' { return store(mut args, own[at], s[end + 1..].clone())? }
+        store(mut args, own[at], "true")?
+        i = end
+    }
+}
+
+pub fn parse_bool(s: str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => .Some(true)
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => .Some(false)
+        _ => .None
+    }
+}
+
+/// Splits an optional sign off a number: whether it is negative, and the rest.
+priv fn sign(s: str) -> (bool, str) {
+    if s.starts_with("-") { return (true, s[1..].clone()) }
+    (false, if s.starts_with("+") { s[1..].clone() } else { s.clone() })
+}
+
+/// A Go decimal float, with underscores between digits, or an infinity or NaN.
+pub fn parse_number(s: str) -> Option<f64> {
+    let (negative, body) = sign(s)
+    match std.text.ascii_lower_str(body) {
+        "inf" | "infinity" => return .Some(if negative { -std.f64.INFINITY } else { std.f64.INFINITY })
+        "nan" => return .Some(std.f64.NAN)
+        _ => {}
+    }
+    let plain = "0"
+    let digits: u64 = 0
+    let exponent = false
+    let point = false
+    let last: u8 = 0
+    for i in 0..body.len() {
+        let c = body.byte(i)
+        let digit = std.text.is_ascii_digit(c)
+        if c == '_' {
+            let next: u8 = if i + 1 < body.len() { body.byte(i + 1) } else { 0 }
+            if !std.text.is_ascii_digit(last) || !std.text.is_ascii_digit(next) { return .None }
+            last = c
+            continue
+        }
+        if digit {
+            digits += 1
+        } else if c == '.' && !point && !exponent {
+            point = true
+        } else if (c == 'e' || c == 'E') && !exponent && digits > 0 {
+            exponent = true
+            digits = 0
+            if last == '.' { plain.push("0") }
+        } else if !((c == '+' || c == '-') && (last == 'e' || last == 'E')) {
+            return .None
+        }
+        if c < 128 { plain.push_byte(c) }
+        last = c
+    }
+    if digits == 0 { return .None }
+    if last == '.' { plain.push("0") }
+    let n = std.num.parse_f64(plain) ?? std.f64.NAN
+    if !n.is_finite() { return .None }
+    .Some(if negative { -n } else { n })
+}
+
+/// A Go integer literal: decimal, or 0x, 0o, 0b and leading-zero octal.
+pub fn parse_int(s: str) -> Option<i64> {
+    let (negative, body) = sign(s)
+    let base: u64 = 10
+    let at: u64 = 0
+    let prefix = std.text.ascii_lower_str(if body.len() >= 2 { body[..body.floor_char_boundary(2)].clone() } else { "" })
+    match prefix {
+        "0x" => { base = 16; at = 2 }
+        "0o" => { base = 8; at = 2 }
+        "0b" => { base = 2; at = 2 }
+        _ => if prefix.starts_with("0") {
+            base = 8
+            at = 1
+        }
+    }
+    let n: u64 = 0
+    let digits: u64 = 0
+    let gap = at == 0
+    for i in at..body.len() {
+        let c = std.text.ascii_lower(body.byte(i))
+        if c == '_' {
+            if gap || i + 1 == body.len() { return .None }
+            gap = true
+            continue
+        }
+        let d: u64 = if std.text.is_ascii_digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { 99 }
+        if d >= base || n > 0x0fff_ffff_ffff_ffff { return .None }
+        n = n * base + d
+        digits += 1
+        gap = false
+    }
+    if digits == 0 || n > 0x7fff_ffff_ffff_ffff { return .None }
+    .Some(if negative { 0 - n.to_i64() } else { n.to_i64() })
+}
+
+/// A Go duration such as `1h2m3.5s`, in nanoseconds.
+pub fn parse_duration(s: str) -> Option<i64> {
+    let (negative, body) = sign(s)
+    if body == "0" { return .Some(0) }
+    if body.is_empty() { return .None }
+    let total: f64 = 0.0
+    let whole: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        let start = i
+        while i < body.len() && (std.text.is_ascii_digit(body.byte(i)) || body.byte(i) == '.') { i += 1 }
+        let value = body[start..i].clone()
+        let from = i
+        while i < body.len() && !std.text.is_ascii_digit(body.byte(i)) && body.byte(i) != '.' { i += 1 }
+        let unit: u64 = match body[from..i].clone() {
+            "ns" => 1
+            "us" | "µs" | "μs" => 1_000
+            "ms" => 1_000_000
+            "s" => 1_000_000_000
+            "m" => 60_000_000_000
+            "h" => 3_600_000_000_000
+            _ => return .None
+        }
+        let (int_text, fraction) = cut(value, ".") ?? (value.clone(), "")
+        if (int_text.is_empty() && fraction.is_empty()) || fraction.contains(".") { return .None }
+        let n: u64 = if int_text.is_empty() { 0 } else { std.text.parse_u64(int_text) ?? return .None }
+        total += n.to_f64() * unit.to_f64()
+        if total > 9.2e18 { return .None }
+        whole += n * unit
+        if !fraction.is_empty() { whole += ((std.num.parse_f64("0.$fraction") ?? 0.0) * unit.to_f64()).to_u64() }
+    }
+    .Some(if negative { 0 - whole.to_i64() } else { whole.to_i64() })
+}
+
+/// Go's Duration.String for a positive duration, such as `1m0s` or `1.5ms`.
+pub fn format_duration(ns: u64) -> str {
+    if ns < 1_000 { return "${ns}ns" }
+    if ns < 1_000_000 { return "${decimal(ns, 1_000)}µs" }
+    if ns < 1_000_000_000 { return "${decimal(ns, 1_000_000)}ms" }
+    let minutes = ns / 60_000_000_000
+    let seconds = "${decimal(ns % 60_000_000_000, 1_000_000_000)}s"
+    if minutes == 0 { return seconds }
+    if minutes < 60 { return "${minutes}m$seconds" }
+    "${minutes / 60}h${minutes % 60}m$seconds"
+}
+
+priv fn decimal(n: u64, unit: u64) -> str {
+    let out = "${n / unit}"
+    let rest = n % unit
+    if rest == 0 { return out }
+    out.push(".")
+    let scale = unit / 10
+    while rest > 0 {
+        out.push_u64(rest / scale)
+        rest = rest % scale
+        if scale > 1 { scale = scale / 10 }
+    }
+    out
+}
+
+priv fn write_flags(mut out: str, title: str, flags: [Flag]) {
+    let names: Vec<str> = []
+    let width: u64 = 0
+    for f in flags {
+        let kind = match f.kind {
+            .Text => " string"
+            .Bool => "[=true|false]"
+            .Number => " float"
+            .Int => " int"
+            .Duration => " duration"
+            .List => " stringArray"
+        }
+        let short = if f.short.is_empty() { "      " } else { "  -${f.short}, " }
+        let name = "$short--${f.name}$kind"
+        if name.len() > width { width = name.len() }
+        names.push(move name)
+    }
+    out.push("\n$title:\n")
+    for i in 0..flags.len() {
+        out.push_pad_end(names[i], width + 3, std.text.Char(32))
+        out.push(flags[i].usage)
+        if !flags[i].default.is_empty() {
+            let quote = if flags[i].kind is .Text { "\"" } else { "" }
+            out.push(" (default $quote${flags[i].default}$quote)")
+        }
+        out.push("\n")
+    }
+}
+
+/// The full help text of one command.
+pub fn help(at: u64, table: [Command]) -> str {
+    let c = table[at].clone()
+    let name = full_name(c.path)
+    let out = if c.long.is_empty() { c.short.clone() } else { c.long.clone() }
+    out.push("\n\nUsage:\n")
+    if c.runnable { out.push("  ${full_name(c.use_line)} [flags]\n") }
+    let children: Vec<u64> = []
+    for i in 0..table.len() { if is_child(table[i], c.path) { children.push(i) } }
+    if children.len() > 0 {
+        let width: u64 = 11
+        for i in children {
+            let (word, _) = leaf(table[i].path)
+            if word.len() > width { width = word.len() }
+        }
+        out.push("  $name [command]\n\nAvailable Commands:\n")
+        for i in children {
+            let (word, _) = leaf(table[i].path)
+            out.push("  ")
+            out.push_pad_end(word, width + 1, std.text.Char(32))
+            out.push("${table[i].short}\n")
+        }
+    }
+    write_flags(mut out, "Flags", own_flags(c))
+    if !c.path.is_empty() {
+        let globals = global_flags()
+        globals.sort_by { a, b => a.name.cmp(b.name) }
+        write_flags(mut out, "Global Flags", globals)
+    }
+    if children.len() > 0 { out.push("\nUse \"$name [command] --help\" for more information about a command.\n") }
+    out
+}

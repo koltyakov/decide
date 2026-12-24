@@ -1,0 +1,148 @@
+namespace decide.jev
+
+priv fn image_part(format: str, data: str) -> decide.json.Json {
+    let url = decide.json.object()
+    url.set("url", .Str("data:image/$format;base64,$data"))
+    let part = decide.json.object()
+    part.set("type", decide.json.text("image_url"))
+    part.set("image_url", move url)
+    part
+}
+
+priv fn validate_data_url_image(data: str, format: str, rules: ImageRules) fails { decide.fault.Error } {
+    if !base64_text_ok(data) {
+        fail decide.fault.usage("image data URLs require standard padded base64, at most 16 MiB decoded")
+    }
+    let .Some(bytes) = decode_base64(data) else { fail decide.fault.usage("invalid image data URL base64") }
+    let info = check_image(bytes, rules)?
+    if format != info.format { fail decide.fault.usage("image data URL MIME type does not match its bytes") }
+}
+
+/// Validates gateway media parts inside one content value and reports whether there are any.
+/// Remote URLs are never fetched, and parts cannot bypass image opt-in or limits.
+priv fn native_images(value: decide.json.Json, provider: str, image_mode: str) -> bool fails { decide.fault.Error } {
+    let found = false
+    match value {
+        .List(items) => for item in items {
+            if native_images(item, provider, image_mode)? { found = true }
+        }
+        .Obj(members) => {
+            let kind = value.str_at("type") ?? ""
+            if image_mode == "none" && (kind == "image_url" || kind == "input_audio" || kind == "video_url" || kind == "file") {
+                fail decide.fault.usage("$provider: Decide supports text and structured decisions only on this route")
+            }
+            if kind == "image_url" {
+                check_image_part(value, provider)?
+                return true
+            }
+            for m in members {
+                if native_images(m.value, provider, image_mode)? { found = true }
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+priv fn check_image_part(value: decide.json.Json, provider: str) fails { decide.fault.Error } {
+    let malformed = decide.fault.usage("image_url must contain an inline PNG/JPEG data URL")
+    let .Some(part) = value.get("image_url") else { fail malformed }
+    if !part.is_object() { fail malformed }
+    let url: view str = part.str_at("url") ?? ""
+    let rules = if provider == "llmgateway" { ImageRules {} } else { OPENROUTER_RULES }
+    for format in ["png", "jpeg"] {
+        let prefix = "data:image/$format;base64,"
+        if url.starts_with(prefix) {
+            validate_data_url_image(url[prefix.len()..], format, rules)?
+            return
+        }
+    }
+    fail decide.fault.usage("image_url must be an inline PNG/JPEG data URL; remote URLs are not fetched")
+}
+
+/// Inline parts by reference, and the bytes one use of each adds to the request.
+priv struct Parts {
+    names: Vec<str>
+    values: Vec<decide.json.Json>
+    costs: Vec<u64>
+}
+
+priv fn Parts.find(p: Parts, name: str) -> Option<u64> { p.names.find_index { n => n == name } }
+
+priv fn Parts.use_part(p: Parts, i: u64, mut budget: u64) -> decide.json.Json fails { decide.fault.Error } {
+    budget += p.costs[i]
+    if budget > MAX_BYTES {
+        fail decide.fault.usage("OpenRouter image-reference expansion exceeds the 32 MiB safety budget")
+    }
+    p.values[i].clone()
+}
+
+/// OpenRouter ignores TypeSafe's assets map, so references become inline image_url parts at their
+/// native positions, including whole-token references inside strings.
+priv fn openrouter_assets(move request: decide.json.Json, matcher: Option<Matcher>) -> decide.json.Json fails { decide.fault.Error } {
+    let .Some(assets) = request.take("assets") else { return request }
+    let .Some(m) = matcher else { return request }
+    let parts = Parts { names: [], values: [], costs: [] }
+    if assets is .Obj(members) {
+        for a in members {
+            let data: view str = a.value.str_at("data_base64") ?? ""
+            let format: view str = a.value.str_at("format") ?? ""
+            // Base64 needs no JSON escaping, so the encoded size is exact.
+            parts.costs.push(image_part(format, "").encode(decide.json.WIRE).len() + data.len() + 8)
+            parts.values.push(image_part(format, data))
+            parts.names.push(a.key.clone())
+        }
+    }
+    let budget: u64 = request.encode(decide.json.WIRE).len()
+    if request.take("state") is .Some(state) { request.set("state", expand(move state, m, parts, mut budget)?) }
+    let questions = decide.json.object()
+    for q in move (request.take("questions") ?? decide.json.object()).into_members() {
+        let decide.json.Member { key, value } = move q
+        if value.take("instructions") is .Some(v) { value.set("instructions", expand(move v, m, parts, mut budget)?) }
+        if value.take("criteria") is .Some(v) {
+            value.set("criteria", if v.is_object() { expand_members(move v, m, parts, mut budget)? } else { expand(move v, m, parts, mut budget)? })
+        }
+        questions.append(key, move value)
+    }
+    request.set("questions", move questions)
+    request
+}
+
+priv fn expand(move value: decide.json.Json, m: Matcher, parts: Parts, mut budget: u64) -> decide.json.Json fails { decide.fault.Error } {
+    if value.is_str("type", "image_url") { return value } // Already validated; never rewrite base64 URLs.
+    match move value {
+        .Str(s) => expand_text(s, m, parts, mut budget)?
+        .List(items) => {
+            let out: Vec<decide.json.Json> = []
+            for item in move items { out.push(expand(move item, m, parts, mut budget)?) }
+            .List(move out)
+        }
+        .Obj(members) => expand_members(.Obj(move members), m, parts, mut budget)?
+        other => other
+    }
+}
+
+priv fn expand_members(move value: decide.json.Json, m: Matcher, parts: Parts, mut budget: u64) -> decide.json.Json fails { decide.fault.Error } {
+    let out = decide.json.object()
+    for entry in move value.into_members() {
+        let decide.json.Member { key, value: v } = move entry
+        out.append(key, expand(move v, m, parts, mut budget)?)
+    }
+    out
+}
+
+priv fn expand_text(s: str, m: Matcher, parts: Parts, mut budget: u64) -> decide.json.Json fails { decide.fault.Error } {
+    if parts.find(s) is .Some(i) { return parts.use_part(i, mut budget)? }
+    let out: Vec<decide.json.Json> = []
+    let last: u64 = 0
+    while m.next(s, last) is .Some(hit) {
+        let (at, r) = hit
+        if at > last { out.push(.Str(s[last..at].clone())) }
+        let name = m.refs[r].clone()
+        if parts.find(name) is .Some(i) { out.push(parts.use_part(i, mut budget)?) }
+        last = at + name.len()
+    }
+    if out.is_empty() { return decide.json.text(s) }
+    if last < s.len() { out.push(.Str(s[last..].clone())) }
+    .List(move out)
+}

@@ -1,0 +1,70 @@
+namespace decide.cli
+
+priv fn own_path() -> str needs { std.sys.Process } fails { decide.fault.Error } {
+    std.sys.Process.self_path() catch { _ => fail decide.fault.failure("cannot locate the running executable") }
+}
+
+/// Copies the running executable to the per-user location shared with the release installers.
+pub fn App.install_self(a: App) needs { World } fails { decide.fault.Error } {
+    let source = own_path()?
+    let dest = decide.installation.binary_path(a.client.env)?
+    let result = decide.installation.install_self(source, dest, a.client.env)?
+    let out = decide.json.object()
+    out.set("ok", .Bool(true))
+    out.set("path", decide.json.text(dest))
+    out.set("changed", .Bool(result.changed))
+    out.set("path_added", .Bool(result.path_added))
+    out.set("on_path", .Bool(result.on_path))
+    if a.args.on("refresh-skills") {
+        let home = decide.credentials.home(a.client.env)?
+        out.set("refreshed", decide.json.texts(decide.installation.refresh_skills(home, "", a.client.env)?))
+    }
+    a.print(out)?
+}
+
+pub fn App.install(a: App, mcp: bool) needs { World } fails { decide.fault.Error } {
+    if mcp && a.args.changed("endpoint") { decide.credentials.validate_endpoint(a.options.endpoint)? }
+    let home = decide.credentials.home(a.client.env)?
+    let project = a.args.text("project")
+    if !project.is_empty() {
+        project = decide.installation.absolute(project)?
+        let kind = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(project)) catch {
+            _ => fail decide.fault.usage("project must be an existing directory")
+        }
+        if !(kind.kind is .Dir) { fail decide.fault.usage("project must be an existing directory") }
+    }
+    let out = decide.json.object()
+    out.set("ok", .Bool(true))
+    if a.args.on("refresh") {
+        out.set("refreshed", decide.json.texts(decide.installation.refresh_skills(home, project, a.client.env)?))
+        return a.print(out)?
+    }
+    let binary = own_path()?
+    let args: Vec<str> = ["--credentials", decide.installation.absolute(a.store_path()?)?]
+    for (name, value) in [("provider", a.options.provider.clone()), ("model", a.options.model.clone()), ("endpoint", a.options.endpoint.clone())] {
+        if !value.is_empty() {
+            args.push("--$name")
+            args.push(value.clone())
+        }
+    }
+    args.push("--timeout")
+    args.push(format_duration(a.timeout_ns))
+    args.push("mcp")
+    if a.options.images { args.push("--experimental-images") }
+    if a.options.long_context { args.push("--long-context") }
+    if a.options.compression != "none" && !a.options.compression.is_empty() {
+        args.push("--compression")
+        args.push(a.options.compression.clone())
+    }
+    let client = a.args.rest[0].clone()
+    let place = decide.installation.locations(client, home, project, a.client.env)?
+    let path = if mcp {
+        decide.installation.install_mcp(place, client, project, binary, args, a.client.env)?
+    } else {
+        let _ = decide.installation.write_skill(place.skill, false)?
+        place.skill.clone()
+    }
+    out.set("client", .Str(client))
+    out.set("path", .Str(path))
+    a.print(out)?
+}

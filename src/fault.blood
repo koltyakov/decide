@@ -1,0 +1,45 @@
+/// Machine-readable failures shared by the CLI and the MCP server.
+namespace decide.fault
+
+pub const FAILURE: u8 = 1
+pub const USAGE: u8 = 2
+pub const AUTH: u8 = 3
+pub const REMOTE: u8 = 4
+pub const REJECTED: u8 = 5
+pub const BATCH: u8 = 6
+pub const INTERRUPTED: u8 = 130
+
+/// A failure with its process exit code. The message never carries private input or keys.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: u8
+    pub message: str
+}
+
+pub fn failure(message: str) -> Error { Error { code: FAILURE, message: message.clone() } }
+pub fn usage(message: str) -> Error { Error { code: USAGE, message: message.clone() } }
+pub fn auth(message: str) -> Error { Error { code: AUTH, message: message.clone() } }
+pub fn remote(message: str) -> Error { Error { code: REMOTE, message: message.clone() } }
+
+/// Work stopped because the process was interrupted.
+pub fn interrupted() -> Error { Error { code: INTERRUPTED, message: "context canceled" } }
+
+/// Names the action, the path and the cause of a local I/O failure.
+pub fn io(action: str, path: str, e: std.sys.IoError) -> Error { failure("$action $path: ${cause(e.kind)}") }
+
+pub fn cause(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .Exists => "file exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected end of file"
+        .WouldBlock => "resource temporarily unavailable"
+        .Other { code } => "system error $code"
+    }
+}

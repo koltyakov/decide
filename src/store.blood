@@ -1,0 +1,104 @@
+/// Atomic private file writes and advisory edit locks.
+namespace decide.store
+
+const LOCK_WAIT_NS: u64 = 5_000_000_000
+const PRIVATE_DIR: u32 = 0x1c0
+const PRIVATE_FILE: u32 = 0x180
+
+pub fn parent(path: str) -> str {
+    let dir = std.path.parent(path) ?? "."
+    if dir.is_empty() { "." } else { dir }
+}
+
+/// Creates each missing ancestor readable by its owner only.
+pub fn make_private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let up = parent(dir)
+    if up != dir { make_private_dirs(up)? }
+    std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR) catch {
+        std.sys.IoError { kind, path } => if kind is .Exists { } else { fail std.sys.IoError { kind, path } }
+    }
+}
+
+/// Takes the edit lock next to `path`; closing the descriptor releases it. It waits briefly, so
+/// concurrent edits serialize instead of failing at once.
+pub fn lock(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { decide.fault.Error } {
+    let name = "$path.decide.lock"
+    make_private_dirs(parent(path)) catch { e => fail decide.fault.io("mkdir", parent(path), e) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .ReadWriteCreate, PRIVATE_FILE) catch {
+        e => fail decide.fault.io("open", name, e)
+    }
+    let start = std.sys.Clock.now()
+    let held = false
+    let gone: Option<decide.fault.Error> = .None
+    while !held && gone is .None {
+        try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            held = true
+        } catch {
+            e => if !(e.kind is .WouldBlock) {
+                gone = .Some(decide.fault.io("lock", name, e))
+            } else if std.sys.Clock.now() - start >= LOCK_WAIT_NS {
+                gone = .Some(decide.fault.failure("file is being edited: $path"))
+            } else {
+                std.sys.Clock.sleep(std.time.millis(25))
+            }
+        }
+    }
+    if gone is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e.clone()
+    }
+    fd
+}
+
+/// Opens a new file next to its destination that no other process is using.
+pub fn create_temp(dir: str, prefix: str, suffix: str, mode: u32) -> (std.os.Fd, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for _ in 0..100 {
+        let (pid, n) = std.sys.Fs.temp_seed(prefix)
+        let path = std.path.join(dir, "$prefix$pid-$n$suffix")
+        match move try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode) {
+            .Ok(fd) => return (move fd, path)
+            .Err(e) => if !(e.kind is .Exists) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+        }
+    }
+    fail std.sys.IoError { kind: .Exists, path: dir.clone() }
+}
+
+/// Replaces `path` with synced private contents, never leaving a partial file.
+pub fn write(path: str, data: [u8]) needs { std.sys.Fs } fails { decide.fault.Error } {
+    try { replace(path, data)? } catch { e => fail decide.fault.io("write", path, e) }
+}
+
+priv fn replace(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = parent(path)
+    make_private_dirs(dir)?
+    let (fd, temp) = create_temp(dir, ".decide-", "", PRIVATE_FILE)?
+    errdefer remove_quiet(temp)
+    fill(move fd, data)?
+    std.sys.Fs.rename(temp, path)?
+    sync_dir(dir)
+}
+
+priv fn fill(move fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Best-effort cleanup: a file that cannot be removed is left behind.
+pub fn remove_quiet(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+/// Makes a completed rename durable. The new contents are already visible, so a failure here only
+/// weakens crash durability and is not reported.
+pub fn sync_dir(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? ()
+}
+
+/// The file's bytes, or `None` when it does not exist.
+pub fn read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match move try std.sys.Fs.read(path) {
+        .Ok(data) => .Some(move data)
+        .Err(e) => if e.kind is .NotFound { .None } else { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    }
+}

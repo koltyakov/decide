@@ -1,30 +1,32 @@
 # Architecture
 
-`cmd/decide` is the production executable. `cmd/decide-bundle` is development tooling and is not installed by `make install`.
+`src/main.blood` is the entry point: it provides the live system services and turns failures into exit codes. Other modules declare the services they need, so tests run them against in-memory files, captured output and a stubbed HTTP client.
 
-| Package | Responsibility |
+| Path | Responsibility |
 | --- | --- |
-| `internal/cli` | Native-field flags, explicit file/stdin inputs, System One recipes, bounded JSONL batches, and provider commands |
-| `internal/agent` | Validated MCP input/output schemas, offline capability discovery, model catalogs, embedded skill resource, and shared workflows |
-| `internal/decision` | Answer selection, acceptance policy validation, dry runs, and gate metadata |
-| `internal/jev` | Provider resolution, native request/image validation, encoding, HTTP, and response validation |
-| `internal/credentials` | Provider-isolated keys, connection settings, and saved default selection |
-| `internal/installation` | Client paths, JSONC/TOML merges, managed skill installation |
-| `internal/store` | Advisory locks and atomic private writes |
-| `internal/fault` | Shared CLI error and decision status categories |
-| `skills` | Embedded CLI and agent guidance |
+| `src/cli` | Native-field flags, explicit file/stdin inputs, System One recipes, bounded JSONL batches, and provider commands |
+| `src/agent` | Validated MCP input/output schemas, offline capability discovery, model catalogs, embedded skill resource, and shared workflows |
+| `src/decision.blood` | Answer selection, acceptance policy validation, dry runs, and gate metadata |
+| `src/jev` | Provider resolution, native request/image validation, encoding, HTTP, and response validation |
+| `src/credentials.blood` | Provider-isolated keys, connection settings, and saved default selection |
+| `src/installation` | Client paths, JSONC/TOML merges, managed skill and executable installation |
+| `src/store.blood` | Advisory locks and atomic private writes |
+| `src/fault.blood` | Shared CLI error and decision status categories |
+| `src/json.blood` | JSON values that keep number text |
+| `src/skill.blood` | The skill from `skills/decide/SKILL.md`, embedded by `tools/embed_skill.blood` |
+| `scripts` | Installers, version-stamped builds, release metadata, smoke tests, and macOS signing |
 
 ## Request flow
 
-CLI and MCP call `decision.Evaluate`. It resolves connection defaults, calls `jev.Prepare`, and passes the result to `decision.Run`, which validates the policies. Preparation copies the request, validates native questions, binds assets, translates provider-specific contracts, and encodes the bounded body. It does not require a key or contact the API.
+CLI and MCP call `decision.evaluate`. It resolves connection defaults, calls `jev.prepare`, and passes the result to `decision.run`, which validates the policies. Preparation copies the request, validates native questions, binds assets, translates provider-specific contracts, and encodes the bounded body. It does not require a key or contact the API.
 
-`jev.Prepare` is built on `jev.Recipe`, which holds everything except state. A recipe validates questions and provider rules, binds and decodes each image once, and records which asset references its questions already contain. `Recipe.Prepare` and `PrepareJSON` then validate one state, check the remaining references, translate, and encode. Translation copies only the containers it changes, so a recipe is immutable and batch records share it concurrently. Asset references match as whole tokens, and a request has at most 256 assets.
+`jev.prepare` is built on `jev.Recipe`, which holds everything except state. A recipe validates questions and provider rules, binds and decodes each image once, and records which asset references its questions already contain. `Recipe.prepare` then validates one state, checks the remaining references, translates, and encodes. Translation copies only the containers it changes, so a recipe is immutable and batch records share it concurrently. Asset references match as whole tokens, and a request has at most 256 assets.
 
-A dry run returns a preview from this prepared request; the summary mode replaces inline image bytes with their size. Execution loads the selected key and calls `Client.Execute` once. Response validation rejects missing decisions, invalid primitive values, unknown Choice keys, and malformed boxes. The workflow layer adds `_decide` metadata only when a policy was explicitly requested; it does not rename API answers.
+A dry run returns a preview from this prepared request; the summary mode replaces inline image bytes with their size. Execution loads the selected key and calls `Client.execute` once. Response validation rejects missing decisions, invalid primitive values, unknown Choice keys, and malformed boxes. The workflow layer adds `_decide` metadata only when a policy was explicitly requested; it does not rename API answers.
 
 Optional gzip/x-gzip/zstd compression runs after JSON or multipart encoding on official/custom routes only. Both original and transmitted bodies are bounded to 32 MiB, and zstd's window is at most 8 MiB. Preflight reports both sizes and uses the same prepared body as execution. Compression never triggers a retry or fallback.
 
-MCP initialization and tool/resource listing use static embedded metadata. Input schemas are enforced before handlers; the SDK's low-level registration alone does not validate calls. Schema failures omit private input values. Handlers decode original argument bytes with preserved JSON numbers. The seven tools share local inspection, model catalogs, and decision preparation with the CLI. `decide://skills/decide` serves embedded bytes without filesystem or API access. Capability inspection resolves local settings but never retrieves a key or probes a provider.
+MCP initialization and tool/resource listing use static embedded metadata. Input schemas are enforced before handlers. At most 16 tool calls run at once and the rest wait. JSON-RPC batches are rejected. Schema failures omit private input values. Handlers receive arguments with JSON numbers preserved. The seven tools share local inspection, model catalogs, and decision preparation with the CLI. `decide://skills/decide` serves embedded bytes without filesystem or API access. Capability inspection resolves local settings but never retrieves a key or probes a provider.
 
 Single primitives use the question key `answer`. Multi-question calls require explicit question selection for gates or value output. Unknown native request members are preserved. JSON numbers retain their representation instead of passing through floating-point conversion before transmission.
 
@@ -53,4 +55,4 @@ Batch reads JSONL states independently of its output writer. Up to `jobs` worker
 - Probability and confidence are distinct. A gate is not permission to perform a downstream action.
 - Build and tests don't install agent configuration, services, or credentials.
 
-Build/release conventions follow Control: six CGO-free platform binaries, manifests, checksums, race tests, and pinned checks. After [Developer ID signing and notarization](macos-signing.md), `decide-bundle --signed-darwin` verifies the submitted binaries against the signing job's digests and builds the other four targets. Release CI signs the resulting metadata with Sigstore and verifies the signatures before publishing. Install scripts resolve one release from its manifest, verify checksums, run the binary once, and then install `decide` or `decide.exe`. They don't verify signatures. Uninstall scripts remove the binary and, on Windows, the `PATH` entry.
+Release CI builds and smoke-tests each of the four platforms on its own runner: macOS arm64, Linux x86-64 and arm64 as static musl executables, and Windows x86-64. After [Developer ID signing and notarization](macos-signing.md), the publish job checks the macOS binary against the signing job's digest, and `scripts/bundle.sh` writes the manifest and checksums, then regenerates them to verify the files. That job never runs the Blood toolchain. It signs the metadata with Sigstore and verifies the signatures before publishing. Install scripts resolve one release from its manifest, verify checksums, run the binary once, and then install `decide` or `decide.exe`. They don't verify signatures. Uninstall scripts remove the binary and, on Windows, the `PATH` entry.

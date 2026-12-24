@@ -1,0 +1,245 @@
+/// Edits one member of a JSON or JSONC document in place. Every other byte, comments and
+/// trailing commas included, stays as it was.
+namespace decide.installation
+
+priv fn invalid() -> decide.fault.Error { decide.fault.failure("MCP configuration is not valid JSON or JSONC") }
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Index after a string that opens at `i`, or the end of an unterminated one.
+priv fn string_end(b: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+    if i < b.len() { i + 1 } else { b.len() }
+}
+
+/// Blanks comments and trailing commas, keeping every offset, and checks that JSON remains.
+priv fn plain(text: [u8]) -> Vec<u8> fails { decide.fault.Error } {
+    let b = text.to_vec()
+    let i: u64 = 0
+    // The last significant byte, and where it is.
+    let last: u8 = 0
+    let last_at: u64 = 0
+    let before_comma: u8 = 0
+    while i < b.len() {
+        let c = b[i]
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if is_space(c) {
+            i += 1
+            continue
+        }
+        if c == '/' && (next == '/' || next == '*') {
+            let end = i + 2
+            if next == '/' {
+                while end < b.len() && b[end] != '\n' { end += 1 }
+            } else {
+                while end + 1 < b.len() && !(b[end] == '*' && b[end + 1] == '/') { end += 1 }
+                if end + 1 >= b.len() { fail invalid() }
+                end += 2
+            }
+            while i < end {
+                if b[i] != '\n' { b[i] = ' ' }
+                i += 1
+            }
+            continue
+        }
+        if (c == '}' || c == ']') && last == ',' && before_comma != '{' && before_comma != '[' && before_comma != ',' { b[last_at] = ' ' }
+        if c == ',' { before_comma = last }
+        last = c
+        last_at = i
+        i = if c == '"' { string_end(b, i) } else { i + 1 }
+    }
+    let _ = decide.json.decode(b) catch { _ => fail invalid() }
+    b
+}
+
+/// An object found in plain JSON, by offsets.
+@derive(Copy)
+priv struct Span {
+    /// The opening brace and the closing brace.
+    open: u64
+    close: u64
+    /// The value of the wanted member.
+    value: Option<(u64, u64)>
+    /// End of the last value, zero when the object is empty.
+    last_end: u64
+    /// Start of the first key.
+    first: u64
+}
+
+priv fn skip(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_space(b[i]) { i += 1 }
+    i
+}
+
+/// Index after the value that starts at `i`. `b` is valid JSON.
+priv fn value_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    if b[i] == '"' { return string_end(b, i) }
+    if b[i] != '{' && b[i] != '[' {
+        while i < b.len() && !is_space(b[i]) && b[i] != ',' && b[i] != '}' && b[i] != ']' { i += 1 }
+        return i
+    }
+    let depth: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            i = string_end(b, i)
+            continue
+        }
+        if c == '{' || c == '[' { depth += 1 }
+        if c == '}' || c == ']' { depth -= 1 }
+        i += 1
+        if depth == 0 { break }
+    }
+    i
+}
+
+/// Scans the object opening at `open` for `key`. A repeated key resolves to its last value, the
+/// one JSON readers use.
+priv fn scan_object(b: [u8], open: u64, key: str) -> Span {
+    let span = Span { open, close: 0, value: .None, last_end: 0, first: 0 }
+    let i = skip(b, open + 1)
+    span.first = i
+    while b[i] != '}' {
+        let key_end = string_end(b, i)
+        let name = decide.json.decode(b[i..key_end]) ?? decide.json.Json.Null
+        let from = skip(b, skip(b, key_end) + 1)
+        let to = value_end(b, from)
+        if (name.as_str() ?? "") == key { span.value = .Some((from, to)) }
+        span.last_end = to
+        i = skip(b, to)
+        if b[i] == ',' { i = skip(b, i + 1) }
+    }
+    span.close = i
+    span
+}
+
+pub fn has_member(text: [u8], key: str) -> bool fails { decide.fault.Error } {
+    let b = plain(text)?
+    let root = skip(b, 0)
+    b[root] == '{' && scan_object(b, root, key).value is .Some(_)
+}
+
+/// Leading whitespace of the line holding offset `at`.
+priv fn line_indent(text: [u8], at: u64) -> str {
+    let start = at
+    while start > 0 && text[start - 1] != '\n' { start -= 1 }
+    let end = start
+    while end < text.len() && (text[end] == ' ' || text[end] == '\t') { end += 1 }
+    std.text.from_utf8_lossy(text[start..end])
+}
+
+/// One indentation step: that of the first indented line, or a tab.
+priv fn indent_unit(text: [u8]) -> str {
+    for i in 0..text.len() {
+        if text[i] == '\n' && i + 1 < text.len() && (text[i + 1] == ' ' || text[i + 1] == '\t') {
+            let unit = line_indent(text, i + 1)
+            if i + 1 + unit.len() < text.len() && !is_space(text[i + 1 + unit.len()]) { return unit }
+        }
+    }
+    "\t"
+}
+
+/// Renders a value whose first line continues a line indented by `base`.
+priv fn render(value: decide.json.Json, base: str, unit: str) -> str {
+    let lines = value.to_text(decide.json.Style { pretty: true }).split("\n")
+    let out = lines[0].clone()
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let depth: u64 = 0
+        while line.starts_with("  ") {
+            line = line[2..].clone()
+            depth += 1
+        }
+        out.push("\n$base")
+        for _ in 0..depth { out.push(unit) }
+        out.push(line)
+    }
+    out
+}
+
+priv fn splice(text: [u8], from: u64, to: u64, insert: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(text[0..from])
+    out.push_str(insert)
+    out.push_bytes(text[to..text.len()])
+    out.into_vec()
+}
+
+/// Sets the member at `keys`, creating the objects above it. An existing parent must be an object.
+pub fn set_member(text: [u8], keys: [str], value: decide.json.Json) -> Vec<u8> fails { decide.fault.Error } {
+    let b = plain(text)?
+    let at = skip(b, 0)
+    let not_object = decide.fault.failure("MCP configuration parent must be an object")
+    for depth in 0..keys.len() {
+        if b[at] != '{' { fail not_object }
+        let span = scan_object(b, at, keys[depth])
+        let last = depth + 1 == keys.len()
+        if span.value is .Some(found) {
+            let (from, to) = found
+            if !last {
+                at = from
+                continue
+            }
+            let same = decide.json.decode(b[from..to]) ?? decide.json.Json.Null
+            if same.encode(decide.json.WIRE).view_of() == value.encode(decide.json.WIRE).view_of() { return text.to_vec() }
+            return splice(text, from, to, render(value, line_indent(text, from), indent_unit(text)))
+        }
+        // Nest the value in the parents that are still missing.
+        let nested = value.clone()
+        let i = keys.len()
+        while i > depth + 1 {
+            i -= 1
+            let outer = decide.json.object()
+            outer.set(keys[i], move nested)
+            nested = move outer
+        }
+        return insert_member(text, b, span, keys[depth], nested)
+    }
+    text.to_vec()
+}
+
+priv fn insert_member(text: [u8], b: [u8], span: Span, key: str, value: decide.json.Json) -> Vec<u8> {
+    let unit = indent_unit(text)
+    let name = decide.json.text(key).to_text(decide.json.Style {})
+    let outer = line_indent(text, span.open)
+    // The end of the object's contents, comments included.
+    let end = span.close
+    while end > span.open + 1 && is_space(text[end - 1]) { end -= 1 }
+    let multiline = std.bytes.find_byte_opt(text[span.open..span.close], '\n') is .Some(_)
+    if span.last_end == 0 {
+        let base = "$outer$unit"
+        let tail = if multiline { "" } else { "\n$outer" }
+        return splice(text, end, end, "\n$base$name: ${render(value, base, unit)}$tail")
+    }
+    // A trailing comma is blank in `b` but still present in `text`.
+    let comma = span.last_end
+    while comma < span.close && !(text[comma] == ',' && b[comma] == ' ' && !in_comment(text, span.last_end, comma)) { comma += 1 }
+    let trailing = comma < span.close
+    if !multiline {
+        let item = "$name: ${render(value, outer, unit)}"
+        return splice(text, end, end, if trailing { " $item," } else { ", $item" })
+    }
+    let base = line_indent(text, span.first)
+    let item = "\n$base$name: ${render(value, base, unit)}"
+    if trailing { return splice(text, end, end, "$item,") }
+    // The comma belongs right after the last value, ahead of any comment on its line.
+    let added = splice(text, end, end, item)
+    splice(added, span.last_end, span.last_end, ",")
+}
+
+/// Whether offset `at` lies in a comment that starts at or after `from`.
+priv fn in_comment(text: [u8], from: u64, at: u64) -> bool {
+    let i = from
+    while i < at {
+        if text[i] == '/' && i + 1 < text.len() && (text[i + 1] == '/' || text[i + 1] == '*') {
+            let line = text[i + 1] == '/'
+            i += 2
+            while i < text.len() && !(if line { text[i] == '\n' } else { text[i] == '/' && text[i - 1] == '*' }) { i += 1 }
+            if i >= at { return true }
+        }
+        i += 1
+    }
+    false
+}

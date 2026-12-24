@@ -4,9 +4,12 @@
   <img src="./assets/logo.png" alt="Decide logo" width="220" />
 </p>
 
-A Go CLI and MCP server for typed decisions. Classify, route, verify, or score evidence with TypeSafe Jev, GPT 6 Luna Decision, Gemini Decision 1, and other compatible decision models.
+A CLI and MCP server for typed decisions, written in [Blood](https://blood-lang.org). Classify, route, verify, or score evidence with TypeSafe Jev, GPT 6 Luna Decision, Gemini Decision 1, and other compatible decision models.
 
 The command is `decide`. Inputs and answers keep Jev's native vocabulary and response format. Independent community project, not affiliated with TypeSafe AI.
+
+> [!WARNING]
+> Blood is a pre-alpha language whose TLS and cryptography have not been audited, and its authors advise against production use. Decide sends provider keys and request contents over that TLS. Use low-value keys you can revoke, or stay on [v0.2.3](https://github.com/koltyakov/decide/releases/tag/v0.2.3), the last Go release.
 
 ## What it does
 
@@ -33,13 +36,15 @@ powershell.exe -NoProfile -c "irm https://raw.githubusercontent.com/koltyakov/de
 
 Installers require published [GitHub releases](https://github.com/koltyakov/decide/releases) and verify SHA-256 checksums. Unix installs to `~/.local/bin`; add it to `PATH` if needed. On Windows, open a new terminal to reload PATH. Set `DECIDE_VERSION` to pin a release or `DECIDE_INSTALL_DIR` to choose a directory.
 
-Or install with Go 1.27.5 or newer:
+Installers do not configure credentials or agent integrations.
 
-```sh
-go install github.com/koltyakov/decide/cmd/decide@latest
-```
+| Platform | Needs |
+| --- | --- |
+| macOS | Apple silicon, macOS 15 or newer |
+| Linux | x86-64 or arm64, any distribution |
+| Windows (experimental) | x86-64 |
 
-Add Go's bin directory to `PATH`. Installers do not configure credentials or agent integrations.
+Blood cannot build for Intel Macs or Windows on Arm yet. v0.2.3 is the last release for them: set `DECIDE_VERSION=v0.2.3`.
 
 ### Upgrade, verify, and uninstall
 
@@ -60,7 +65,7 @@ cosign verify-blob --bundle checksums.txt.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
 ```
 
-To uninstall, run `scripts/uninstall.sh` or `scripts/uninstall.ps1` (the PowerShell script also removes the `PATH` entry); `make uninstall` runs the one for your platform. A `go install` build lives in `GOBIN`; remove it there. Uninstalling keeps saved credentials, MCP entries, and skills; remove those by hand.
+To uninstall, run `scripts/uninstall.sh` or `scripts/uninstall.ps1` (the PowerShell script also removes the `PATH` entry); `make uninstall` runs the one for your platform. A build from an earlier `go install` lives in `GOBIN`; remove it there. Uninstalling keeps saved credentials, MCP entries, and skills; remove those by hand.
 
 ## Connect a provider
 
@@ -132,16 +137,22 @@ Batch validates the recipe once, reuses it for each JSONL state, preserves input
 
 ## Build and test
 
-Requires Go 1.27.5 or newer. No CGO dependency.
+Requires the Blood version pinned in [`package.blood`](package.blood) and Clang 16 or newer. Apple's Clang does not work with Blood 0.0.22, so on macOS install LLVM and point `BLOOD_CC` at it:
 
 ```sh
-make build
-make fmt-check
-make lint
-make check
+brew install llvm@20
+export BLOOD_CC="$(brew --prefix llvm@20)/bin/clang"
 ```
 
-`make build` produces `bin/decide`; `make install` builds it and runs `bin/decide install-self --refresh-skills`, which copies the binary to the installers' location (`DECIDE_INSTALL_DIR`, `~/.local/bin`, or `%LOCALAPPDATA%\Programs\decide` with a user `PATH` entry) and refreshes existing managed skills. An existing destination is never executed: identical bytes are reused, and other files are replaced only when their Go build metadata identifies `decide`. `make uninstall` runs the platform uninstall script. Tests use local fake APIs, never live credentials. `make release-local` builds and verifies six platform bundles; `make ci` runs the full local CI checks. See `make help` and the [contributor guide](AGENTS.md).
+Then:
+
+```sh
+make deps
+make check lint test
+make build
+```
+
+`make build` produces `bin/decide`; `make install` builds it and runs `bin/decide install-self --refresh-skills`, which copies the binary to the installers' location (`DECIDE_INSTALL_DIR`, `~/.local/bin`, or `%LOCALAPPDATA%\Programs\decide`) and refreshes existing managed skills. On Windows, only the PowerShell installer adds that directory to `PATH`. An existing destination is never executed: identical bytes are reused, and other files are replaced only when they are builds of `decide`, including the earlier Go releases. `make uninstall` runs the platform uninstall script. Tests use in-memory services, never live credentials. `make release-local` builds and verifies a bundle for your platform; `make ci` runs every local check and needs Docker. See `make help` and the [contributor guide](AGENTS.md).
 
 ## Documentation
 
@@ -152,7 +163,7 @@ make check
 
 ## Limits and trust
 
-Decision calls may be billed. Decide never automatically retries a request, downgrades a model, or switches providers. Endpoint overrides receive credentials, so use only trusted endpoints. HTTPS is required except on loopback, and redirects are disabled.
+Decision calls may be billed. Decide never automatically retries a request, downgrades a model, or switches providers. Endpoint overrides receive credentials, so use only trusted endpoints. HTTPS is required except on loopback, and redirects are disabled. Connections use IPv4 and ignore `HTTP_PROXY` and `HTTPS_PROXY`.
 
 Images and Box are experimental and need explicit opt-in on a supporting provider. A Box has no not-found result; pair it with a presence question. Decide never acts on coordinates or treats a model answer as authorization for a downstream action.
 

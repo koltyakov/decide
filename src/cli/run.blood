@@ -1,0 +1,301 @@
+namespace decide.cli
+
+/// Settings shared by every command of one invocation.
+pub struct App {
+    pub client: decide.jev.Client
+    pub options: decide.jev.Options
+    pub args: Args
+    pretty: bool
+    timeout_ns: u64
+}
+
+const BLANK_CHECKED: [str; 8] = [
+    "provider", "credentials", "project", "state-file", "instructions-file", "criteria-file", "states", "only-failed"
+]
+
+/// Runs one command line and returns when its output is written.
+pub fn run(argv: [str], env: std.sys.EnvMap, version: str) needs { World } fails { decide.fault.Error } {
+    let table = commands()
+    let args = parse(argv, table)?
+    let path = table[args.command].path.clone()
+    if args.on("help") || !table[args.command].runnable { return print_text(help(args.command, table))? }
+    if path.is_empty() && args.on("version") { return print_text("decide version $version\n")? }
+    if path == "help" {
+        let at = named(args.rest, table)
+        return print_text(help(at, table))?
+    }
+    check_arguments(path, args)?
+    let timeout = args.duration_ns("timeout", 60_000_000_000)
+    if timeout <= 0 { fail decide.fault.usage("timeout must be positive") }
+    // An empty shell expansion must not select a default provider, credential store, input stream,
+    // or global install location.
+    for name in BLANK_CHECKED {
+        if args.changed(name) && args.text(name).trim().is_empty() { fail decide.fault.usage("--$name must not be blank") }
+    }
+    if args.changed("endpoint") && args.text("endpoint").is_empty() { fail decide.fault.usage("--endpoint requires a URL") }
+    if path.is_empty() { return print_text(help(0, table))? }
+    let timeout_ns = timeout.to_u64()
+    let app = App {
+        client: decide.jev.Client { store: "", env: env.clone(), timeout_ms: (timeout_ns + 999_999) / 1_000_000, version: version.clone() }
+        options: decide.jev.Options {
+            provider: args.text("provider"), model: args.text("model"), endpoint: args.text("endpoint")
+            images: args.on("experimental-images"), long_context: args.on("long-context")
+            compression: args.text_or("compression", "none")
+        }
+        pretty: args.on("pretty"), timeout_ns, args: move args
+    }
+    match path {
+        "noul" | "choice" | "score" | "box" => app.primitive(path)?
+        "systemone" => app.system_one()?
+        "batch" => app.batch()?
+        "models" => {
+            app.connect_store()?
+            app.print(app.client.models(app.options.clone())?)?
+        }
+        "capabilities" => {
+            app.connect_store()?
+            app.print(app.client.describe(app.options.clone())?)?
+        }
+        "mcp" => {
+            app.connect_store()?
+            decide.agent.serve(app.client, app.options)?
+        }
+        "version" => app.version()?
+        "install-mcp" => app.install(true)?
+        "install-skill" => app.install(false)?
+        "install-self" => app.install_self()?
+        _ => app.providers(path)?
+    }
+}
+
+priv fn check_arguments(path: str, a: Args) fails { decide.fault.Error } {
+    let n = a.rest.len()
+    match path {
+        "batch" | "systemone" | "providers use" | "providers connect" => {
+            if n != 1 || a.rest[0].trim().is_empty() { fail decide.fault.usage("$path requires exactly one argument") }
+        }
+        "providers status" | "providers test" | "providers disconnect" => {
+            if n > 1 { fail decide.fault.usage("provide at most one provider") }
+            if n == 1 && a.rest[0].trim().is_empty() { fail decide.fault.usage("provider must not be blank") }
+        }
+        "install-mcp" | "install-skill" => {
+            if a.on("refresh") {
+                if n != 0 { fail decide.fault.usage("--refresh updates every client's managed skill; omit CLIENT") }
+            } else if n != 1 {
+                fail decide.fault.usage("provide a client: ${std.text.join(decide.installation.client_names(), ", ")}")
+            }
+        }
+        _ => if n > 0 {
+            let quoted = decide.json.text(a.rest[0]).to_text(decide.json.Style {})
+            fail decide.fault.usage("unknown command $quoted for \"${full_name(path)}\"")
+        }
+    }
+}
+
+/// The credential file: flag, then environment, then the per-user default.
+pub fn App.store_path(a: App) -> str fails { decide.fault.Error } {
+    let path = a.args.text("credentials")
+    if path.is_empty() { path = decide.jev.env_text(a.client.env, "DECIDE_CREDENTIALS_FILE") }
+    if path.is_empty() { decide.credentials.default_path(a.client.env)? } else { path }
+}
+
+pub fn App.connect_store(mut a: App) fails { decide.fault.Error } { a.client.store = a.store_path()? }
+
+pub fn print_text(s: str) needs { std.sys.Stdio } fails { decide.fault.Error } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch { e => fail decide.fault.io("write", "/dev/stdout", e) }
+}
+
+pub fn App.print(a: App, value: decide.json.Json) needs { std.sys.Stdio } fails { decide.fault.Error } {
+    let text = value.to_text(decide.json.Style { pretty: a.pretty })
+    text.push("\n")
+    print_text(text)?
+}
+
+/// Build and platform facts for diagnosing installs.
+priv fn App.version(a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { decide.fault.Error } {
+    let os = match std.os.target() {
+        .MacOs => "darwin"
+        .Linux => "linux"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+    let arch = match std.os.host_cpu() {
+        .Aarch64 => "arm64"
+        .X86_64 => "amd64"
+    }
+    if !a.args.on("json") { return print_text("decide ${a.client.version} $os/$arch\n")? }
+    let info = decide.json.object()
+    info.set("version", decide.json.text(a.client.version))
+    info.set("os", decide.json.text(os))
+    info.set("arch", decide.json.text(arch))
+    info.set("blood", decide.json.text(TOOLCHAIN))
+    if own_checksum() is .Some(sum) { info.set("sha256", .Str(sum)) }
+    a.print(info)?
+}
+
+/// The compiler release this source is written for; the manifest pins the same one.
+const TOOLCHAIN: str = "0.0.22"
+
+priv fn own_checksum() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let path = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .None }
+    match try decide.installation.file_sha256(path) {
+        .Ok(sum) => .Some(sum)
+        .Err(_) => .None
+    }
+}
+
+/// Output and gate flags of one execution.
+pub struct Execution {
+    output: str
+    dry_run: bool
+    answer: str
+    policies: Vec<decide.decision.Policy>
+    mode: decide.decision.Mode
+}
+
+priv fn policies_of(a: Args) -> Vec<decide.decision.Policy> fails { decide.fault.Error } {
+    if a.changed("policy") {
+        for name in ["at-least", "at-most", "is", "min-confidence"] {
+            if a.changed(name) {
+                fail decide.fault.usage("--policy replaces --at-least, --at-most, --is, and --min-confidence")
+            }
+        }
+        return decide.decision.parse_policies(std.bytes.of_str(a.text("policy")).view_of())?
+    }
+    let p = decide.decision.Policy {
+        answer: a.text("answer"), at_least: a.number("at-least"), at_most: a.number("at-most")
+        min_confidence: a.number("min-confidence")
+    }
+    if a.changed("is") { p.is_any = .Some(a.list("is")) }
+    [move p]
+}
+
+pub fn Execution.of(a: Args) -> Execution fails { decide.fault.Error } {
+    let dry_run = a.on("dry-run")
+    Execution {
+        output: a.text_or("output", "json"), dry_run, answer: a.text("answer"), policies: policies_of(a)?
+        mode: if !dry_run { .Execute } else if a.text("preview-images") == "summary" { .Summary } else { .Preview }
+    }
+}
+
+/// The answer for value output: `--answer`, else a single policy's answer.
+priv fn Execution.selection(x: Execution) -> str {
+    if x.answer.is_empty() && x.policies.len() == 1 { x.policies[0].answer.clone() } else { x.answer.clone() }
+}
+
+/// Checks output selection and gates before any billable work.
+pub fn Execution.validate(x: Execution, a: Args, questions: decide.json.Json) fails { decide.fault.Error } {
+    if x.output != "json" && x.output != "raw" && x.output != "value" {
+        fail decide.fault.usage("--output must be json, value, or raw")
+    }
+    let images = a.text_or("preview-images", "full")
+    if images != "full" && images != "summary" { fail decide.fault.usage("--preview-images must be full or summary") }
+    if a.changed("preview-images") && !x.dry_run { fail decide.fault.usage("--preview-images requires --dry-run") }
+    if x.dry_run && x.output != "json" { fail decide.fault.usage("--dry-run requires JSON output") }
+    if x.output == "raw" && decide.decision.any_active(x.policies) {
+        fail decide.fault.usage("raw output cannot include policy gates; use json or value")
+    }
+    decide.decision.validate_policies(x.policies, questions)?
+    if x.output == "value" { let _ = decide.decision.select(questions, x.selection())? }
+}
+
+priv fn App.execute(mut a: App, move request: decide.json.Json, move options: decide.jev.Options, x: Execution) needs { World } fails { decide.fault.Error } {
+    a.connect_store()?
+    decide.jev.validate(request)?
+    let questions = (request.get("questions") ?? decide.json.Json.Null).to_owned()
+    x.validate(a.args, questions)?
+    let result = decide.decision.evaluate(a.client, move request, move options, x.policies, x.mode)?
+    match x.output {
+        "raw" => a.print(result.raw)?
+        "value" => {
+            let name = decide.decision.select(questions, x.selection())?
+            let value = decide.decision.value_of(result.raw, questions, name)
+            if value.as_str() is .Some(s) { print_text("${s.to_owned()}\n")? } else { a.print(value)? }
+        }
+        _ => a.print(result.response)?
+    }
+    if result.rejected { fail decide.fault.Error { code: decide.fault.REJECTED, message: "decision gate not met" } }
+}
+
+/// One text source given as a literal flag or a file.
+priv fn literal_or_file(a: Args, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    let file = "$name-file"
+    if a.changed(file) { return read_file(a.text(file))? }
+    std.bytes.of_str(a.text(name)).view_of().to_vec()
+}
+
+priv fn App.primitive(mut a: App, kind: str) needs { World } fails { decide.fault.Error } {
+    let input = StateInput.of(a.args)?
+    let format = a.args.text_or("instructions-format", "text")
+    if format != "text" && format != "json" { fail decide.fault.usage("--instructions-format must be text or json") }
+    let instructions = a.args.changed("instructions")
+    let instructions_file = a.args.changed("instructions-file")
+    let criteria = a.args.changed("criteria")
+    let criteria_file = a.args.changed("criteria-file")
+    if instructions && instructions_file { fail decide.fault.usage("choose --instructions or --instructions-file") }
+    if criteria && criteria_file { fail decide.fault.usage("choose --criteria or --criteria-file") }
+    if !instructions && !instructions_file && !criteria && !criteria_file {
+        fail decide.fault.usage("provide --instructions or --criteria to define the question")
+    }
+    let images = a.args.list("image")
+    // Count stdin consumers before reading any stream.
+    let consumers: u64 = 0
+    if input.uses_stdin() && (input.explicit || images.is_empty()) { consumers += 1 }
+    if image_uses_stdin(images) { consumers += 1 }
+    if instructions_file && a.args.text("instructions-file") == "-" { consumers += 1 }
+    if criteria_file && a.args.text("criteria-file") == "-" { consumers += 1 }
+    if consumers > 1 { fail decide.fault.usage("stdin can supply only one of state, instructions, criteria, or image") }
+
+    let instruction = decode_state(literal_or_file(a.args, "instructions")?, format)?
+    let q = decide.json.object()
+    q.set("type", decide.json.text(kind))
+    q.set("instructions", move instruction)
+    if criteria || criteria_file { q.set("criteria", decide.jev.decode(literal_or_file(a.args, "criteria")?)?) }
+    let questions = decide.json.object()
+    questions.set("answer", move q)
+    let request = decide.json.object()
+    request.set("state", decide.json.text(""))
+    request.set("questions", questions.clone())
+    decide.jev.validate(request)?
+    let x = Execution.of(a.args)?
+    x.validate(a.args, questions)?
+
+    let (attachments, image_state) = load_images(images, a.options.images, true)?
+    if images.is_empty() {
+        request.set("state", input.read()?)
+    } else if input.explicit {
+        let both = decide.json.object()
+        both.set("context", input.read()?)
+        both.set("images", move image_state)
+        request.set("state", move both)
+    } else {
+        request.set("state", move image_state)
+    }
+    let options = a.options.clone()
+    options.attachments = move attachments
+    a.execute(move request, move options, x)?
+}
+
+pub fn read_recipe(path: str) -> decide.json.Json needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { decide.fault.Error } {
+    let recipe = decide.jev.decode(read_file(path)?)?
+    if recipe.is_null() { fail decide.fault.usage("recipe must be a JSON object with named questions") }
+    if !recipe.is_object() { fail decide.fault.usage("invalid JSON input") }
+    recipe
+}
+
+priv fn App.system_one(mut a: App) needs { World } fails { decide.fault.Error } {
+    let input = StateInput.of(a.args)?
+    let images = a.args.list("image")
+    let from_stdin = input.explicit && input.uses_stdin()
+    let image_stdin = image_uses_stdin(images)
+    let path = a.args.rest[0].clone()
+    if (path == "-" && (from_stdin || image_stdin)) || (from_stdin && image_stdin) {
+        fail decide.fault.usage("stdin can supply only one of recipe, state, or image")
+    }
+    let request = read_recipe(path)?
+    if input.explicit { request.set("state", input.read()?) }
+    let (attachments, _) = load_images(images, a.options.images, false)?
+    let options = a.options.clone()
+    options.attachments = move attachments
+    a.execute(move request, move options, Execution.of(a.args)?)?
+}

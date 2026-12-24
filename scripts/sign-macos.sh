@@ -41,14 +41,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-assets=("${project}_darwin_arm64" "${project}_darwin_amd64")
+assets=("${project}_darwin_arm64")
 mkdir "$work/payload"
 for asset in "${assets[@]}"; do
   input="$directory/$asset"
   [[ -f $input && ! -L $input ]] || fail "missing regular file $input"
-  arch=arm64
-  if [[ $asset == *_amd64 ]]; then arch=x86_64; fi
-  [[ $(lipo -archs "$input") == "$arch" ]] || fail "wrong architecture for $asset"
+  [[ $(lipo -archs "$input") == arm64 ]] || fail "wrong architecture for $asset"
   install -m 755 "$input" "$work/payload/$asset"
 done
 
@@ -122,12 +120,12 @@ xcrun notarytool submit "$work/submission.zip" "${auth[@]}" --no-progress --outp
 id=$(jq -er '.id | select(type == "string" and length > 0)' "$work/submission.json")
 echo "Apple notarization submission: $id"
 # Ubuntu waits for acceptance and checks the log against the submitted ZIP
-# and both code hashes. The release also verifies the signed files on macOS.
+# and the code hash. The release also verifies the signed files on macOS.
 [[ $id =~ ^[a-fA-F0-9-]{36}$ ]] || fail 'invalid submission ID'
 {
   echo "submission_id=$id"
   echo "archive_sha256=$(shasum -a 256 "$work/submission.zip" | cut -d ' ' -f 1)"
-  echo "code_hashes=${hashes[0]},${hashes[1]}"
+  echo "code_hash=${hashes[0]}"
 } >> "$GITHUB_OUTPUT"
 for asset in "${assets[@]}"; do
   mv "$work/payload/$asset" "$directory/$asset"

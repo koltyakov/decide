@@ -1,0 +1,220 @@
+/// Installs MCP configuration, managed skills and the executable itself.
+namespace decide.installation
+
+/// Identifies skill files that decide owns and may overwrite.
+pub const MANAGED_MARKER: str = "<!-- Managed by decide -->"
+
+const CLIENTS: [str; 9] = ["opencode", "claude", "cursor", "copilot", "codex", "devin", "windsurf", "antigravity", "agents"]
+
+/// Every supported client, in documentation order.
+pub fn client_names() -> Vec<str> { [c.clone() for c in CLIENTS] }
+
+/// Where one client keeps its configuration and skills.
+pub struct Paths {
+    /// Empty when the client has no documented file for this scope.
+    pub mcp: str
+    pub skill: str
+    /// Objects that hold the server entry, outermost first.
+    pub server_path: Vec<str>
+    pub toml: bool
+}
+
+pub fn absolute(path: str) -> str needs { std.sys.Fs } fails { decide.fault.Error } {
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    let here = std.sys.Fs.resolve(".") catch { e => fail decide.fault.io("getwd", ".", e) }
+    std.path.normalize(std.path.join(here, path))
+}
+
+priv fn config_home(home: str, env: std.sys.EnvMap) -> str {
+    let base = env.get("XDG_CONFIG_HOME") ?? ""
+    if base.is_empty() { std.path.join(home, ".config") } else { base }
+}
+
+/// Follows Control's global and project-local client layouts.
+pub fn locations(client: str, home: str, project: str, env: std.sys.EnvMap) -> Paths fails { decide.fault.Error } {
+    let global = project.is_empty()
+    let base = if global { home.clone() } else { project.clone() }
+    let server: Vec<str> = ["mcpServers"]
+    let (config, skill) = match client {
+        "opencode" => {
+            server = ["mcp", "servers"]
+            if global {
+                base = config_home(home, env)
+                ("opencode/opencode.json", "opencode/skills/decide")
+            } else {
+                ("opencode.json", ".opencode/skills/decide")
+            }
+        }
+        "claude" => (if global { ".claude.json" } else { ".mcp.json" }, ".claude/skills/decide")
+        "cursor" => (".cursor/mcp.json", ".cursor/skills/decide")
+        "copilot" => if global { (".copilot/mcp-config.json", ".copilot/skills/decide") } else {
+            server = ["servers"]
+            (".vscode/mcp.json", ".github/skills/decide")
+        }
+        "codex" => (".codex/config.toml", ".agents/skills/decide")
+        "devin" => if global {
+            base = config_home(home, env)
+            if std.os.target() is .Windows {
+                base = env.get("APPDATA") ?? ""
+                if base.is_empty() { base = std.path.join(std.path.join(home, "AppData"), "Roaming") }
+            }
+            ("devin/mcp_config.json", "devin/skills/decide")
+        } else { (".devin/mcp_config.json", ".devin/skills/decide") }
+        "windsurf" => if global {
+            (".codeium/windsurf/mcp_config.json", ".codeium/windsurf/skills/decide")
+        } else { ("", ".windsurf/skills/decide") }
+        "antigravity" => if global {
+            (".gemini/config/mcp_config.json", ".gemini/config/skills/decide")
+        } else { (".agents/mcp_config.json", ".agents/skills/decide") }
+        "agents" => (".agents/mcp.json", ".agents/skills/decide")
+        _ => fail decide.fault.failure("client must be opencode, claude, cursor, copilot, codex, devin, windsurf, antigravity, or agents")
+    }
+    Paths {
+        mcp: if config.is_empty() { "" } else { std.path.normalize(std.path.join(base, config)) }
+        skill: std.path.normalize(std.path.join(base, "$skill/SKILL.md"))
+        server_path: move server, toml: client == "codex"
+    }
+}
+
+/// Writes the embedded skill unless an unmanaged file exists, and reports whether the file
+/// changed. With `existing_only`, a missing, unmanaged or non-regular file is left alone instead.
+pub fn write_skill(path: str, existing_only: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { decide.fault.Error } {
+    if existing_only {
+        // Don't adopt symlinked or special files during discovery.
+        let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+        if !(st.kind is .File) { return false }
+    }
+    let lock = decide.store.lock(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let old = decide.store.read(path) catch { e => fail decide.fault.io("open", path, e) }
+    if old is .Some(data) {
+        if !std.text.from_utf8_lossy(data).contains(MANAGED_MARKER) {
+            if existing_only { return false }
+            fail decide.fault.failure("refusing to overwrite unmanaged skill: $path")
+        }
+        if data.view_of() == std.bytes.of_str(decide.skill.TEXT).view_of() { return false }
+    } else if existing_only {
+        return false
+    }
+    decide.store.write(path, std.bytes.of_str(decide.skill.TEXT).view_of())?
+    true
+}
+
+/// Rewrites previously installed managed skills for every client. It never creates new ones, so
+/// an upgrade updates existing integrations without adding any.
+pub fn refresh_skills(home: str, project: str, env: std.sys.EnvMap) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { decide.fault.Error } {
+    let refreshed: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for client in CLIENTS {
+        let path = locations(client, home, project, env)?.skill.clone()
+        if seen.contains(path) { continue }
+        seen.insert(path.clone())
+        if write_skill(path, true)? { refreshed.push(move path) }
+    }
+    refreshed
+}
+
+/// Registers the MCP server with a client and returns the configuration path. OpenCode's own
+/// command line is used when present, so it can choose the effective file.
+pub fn install_mcp(place: Paths, client: str, project: str, binary: str, args: [str], env: std.sys.EnvMap) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { decide.fault.Error } {
+    if place.mcp.is_empty() {
+        fail decide.fault.failure("legacy Windsurf/Cascade has no documented project MCP config; use devin for current project integration or omit --project for legacy Windsurf")
+    }
+    if client == "opencode" {
+        if find_program("opencode", env) is .Some(cli) {
+            add_with_opencode(cli, project, binary, args)?
+            return place.mcp.clone()
+        }
+    }
+    if place.toml { return merge_toml(place.mcp, binary, args)? }
+    let entry = decide.json.object()
+    if client == "opencode" {
+        let command = decide.json.list()
+        command.push(decide.json.text(binary))
+        for a in args { command.push(decide.json.text(a)) }
+        entry.set("type", decide.json.text("local"))
+        entry.set("command", move command)
+    } else {
+        entry.set("type", decide.json.text("stdio"))
+        entry.set("command", decide.json.text(binary))
+        entry.set("args", decide.json.texts(args))
+    }
+    merge_json(place, entry)?
+}
+
+priv fn find_program(name: str, env: std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
+    let names: Vec<str> = if std.os.target() is .Windows { ["$name.exe", "$name.cmd"] } else { [name.clone()] }
+    for dir in std.path.split_paths(env.get("PATH") ?? "") {
+        if !std.path.is_abs(dir) { continue }
+        for n in names {
+            let path = std.path.join(dir, n)
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => continue }
+            if st.kind is .File && (std.os.target() is .Windows || st.mode & 0x49 != 0) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+priv fn add_with_opencode(cli: str, project: str, binary: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } fails { decide.fault.Error } {
+    let cmd = std.sys.command(cli)
+    for a in ["mcp", "add", "decide"] { std.sys.arg(mut cmd, a) }
+    if project.is_empty() { std.sys.arg(mut cmd, "--global") } else { std.sys.in_dir(mut cmd, project) }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, binary)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail decide.fault.io("run", cli, e) }
+    // Stdout carries this command's JSON result, so the child's output goes to stderr.
+    for text in [out.stdout.clone(), out.stderr.clone()] {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of()) ?? ()
+    }
+    match out.status {
+        .Code { code } => if code != 0 { fail decide.fault.failure("exit status $code") }
+        _ => fail decide.fault.failure("opencode was stopped by a signal")
+    }
+}
+
+/// Keeps the first original as `FILE.decide-backup`, then replaces the file.
+priv fn save(path: str, original: [u8], content: [u8]) needs { std.sys.Fs } fails { decide.fault.Error } {
+    if original == content { return }
+    let backup = "$path.decide-backup"
+    if original.len() > 0 && !(std.sys.Fs.exists(backup) ?? true) { decide.store.write(backup, original)? }
+    decide.store.write(path, content)?
+}
+
+/// Replaces the Codex entry and leaves every other line, comments included, as it is.
+priv fn merge_toml(path: str, binary: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { decide.fault.Error } {
+    let lock = decide.store.lock(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let original = (decide.store.read(path) catch { e => fail decide.fault.io("open", path, e) }) ?? []
+    let text = std.text.from_utf8(original) catch { _ => fail decide.fault.failure("invalid TOML in $path") }
+    let quoted = std.text.join([toml.format_toml_string(a) for a in args], ", ")
+    let ops: Vec<toml.EditOp> = [
+        .Del { path: "mcp_servers.decide", if_exists: true }
+        .Set { path: "mcp_servers.decide.command", raw_value: binary.clone(), as_string: true }
+        .Set { path: "mcp_servers.decide.args", raw_value: "[$quoted]", as_string: false }
+    ]
+    // Parse errors can quote private settings, so only the location is reported.
+    let edited = toml.edit(text, ops) catch {
+        toml.EditError.Parse { error } => fail decide.fault.failure("invalid TOML in $path at line ${error.line}")
+        _ => fail decide.fault.failure("mcp_servers is not a table")
+    }
+    save(path, original, std.bytes.of_str(edited).view_of())?
+    path.clone()
+}
+
+priv fn merge_json(place: Paths, entry: decide.json.Json) -> str needs { std.sys.Fs, std.sys.Clock } fails { decide.fault.Error } {
+    let path = place.mcp.clone()
+    if std.sys.Fs.exists("${path}c") ?? false { path = "${path}c" }
+    let lock = decide.store.lock(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let original = (decide.store.read(path) catch { e => fail decide.fault.io("open", path, e) }) ?? []
+    let text = if original.is_empty() { std.bytes.of_str("{}\n").view_of().to_vec() } else { original.clone() }
+    let keys = place.server_path.clone()
+    keys.push("decide")
+    let edited = set_member(text, keys, entry)?
+    if place.mcp.ends_with("opencode.json") && !has_member(edited, "$$schema")? {
+        edited = set_member(edited, ["$$schema"], decide.json.text("https://opencode.ai/config.json"))?
+    }
+    save(path, original, edited)?
+    path
+}

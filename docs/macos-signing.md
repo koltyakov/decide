@@ -1,8 +1,8 @@
 # macOS signing and rehearsals
 
-The [Release workflow](../.github/workflows/release.yml) signs Intel and Apple
-Silicon executables with Developer ID Application, hardened runtime and a
-secure timestamp. Only release tag pushes publish. Manual runs are rehearsals.
+The [Release workflow](../.github/workflows/release.yml) signs the Apple
+Silicon executable with Developer ID Application, hardened runtime and a
+secure timestamp. Blood cannot build for Intel Macs yet. Only release tag pushes publish. Manual runs are rehearsals.
 
 ## Check the credentials
 
@@ -17,7 +17,7 @@ Run from the repository checkout, using the rehearsal tag as the actual ref:
 gh workflow run release.yml --ref v1.2.3-rehearsal
 ```
 
-The default `notarize=false` signs disposable copies, checks both architectures
+The default `notarize=false` signs a disposable copy, checks its architecture
 and the certificate chain, then authenticates with `notarytool history`. Empty
 history is fine. This contacts Apple for timestamps and authentication but
 does not submit software. Check that the `macos` job ran and passed.
@@ -41,12 +41,12 @@ Set `APPLE_SIGNING_IDENTITY` to the full Developer ID Application common name,
 
 The Mac submits one ZIP and exits. Ubuntu uses only the P8 and API identifiers
 to check Apple's status every 30 seconds for up to one hour. It requires an
-accepted submission, the exact archive SHA-256 and both code hashes in Apple's
+accepted submission, the exact archive SHA-256 and the code hash in Apple's
 ticket log. On timeout, re-run **failed jobs** to check the original submission
-ID. Re-running the signing job changes the timestamps and submits again.
+ID. Re-running the signing job changes the timestamp and submits again.
 
-On release pushes a fresh Mac checks the submitted executables against the
-signing job's digests and verifies both tickets online. Packaging checks the
-digests again before producing release checksums. Standalone executables
+On release pushes a fresh Mac checks the submitted executable against the
+signing job's digest and verifies its ticket online. Packaging checks the
+digest again before producing release checksums. Standalone executables
 cannot be stapled. `bash scripts/test-macos-signing.sh` tests the signing
 and submission handoff offline with simulated Apple tools.

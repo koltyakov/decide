@@ -1,0 +1,382 @@
+/// Serves the native Jev request vocabulary over MCP on stdio.
+namespace decide.agent
+
+const RESOURCE_URI: str = "decide://skills/decide"
+/// Protocols negotiated by `initialize`, newest first, after the stateless one.
+const STATELESS: str = "2026-07-28"
+const LEGACY: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+const META_SERVER: str = "io.modelcontextprotocol/serverInfo"
+
+const INVALID_REQUEST: i64 = -32600
+const NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+const INTERNAL: i64 = -32603
+const UNSUPPORTED_VERSION: i64 = -32022
+
+const MAX_LINE: u64 = 34_603_008
+/// Tool calls in progress at once. Further calls wait in order.
+const WORKERS: u64 = 16
+/// How often a running call looks for a cancellation notice.
+const CANCEL_CHECK_NS: u64 = 50_000_000
+
+/// A failed JSON-RPC request.
+priv struct RpcError {
+    code: i64
+    message: str
+    data: decide.json.Json = decide.json.Json.Null
+}
+
+priv struct Call {
+    /// The request id as JSON text, which names the call in cancellations.
+    key: str
+    id: decide.json.Json
+    tool: u64
+    arguments: decide.json.Json
+    stateless: bool
+}
+
+/// What every worker shares.
+priv struct Server {
+    client: decide.jev.Client
+    defaults: decide.jev.Options
+    tools: Vec<Tool>
+}
+
+/// Runs until stdin closes or the process is interrupted. Tool calls run on workers, so a slow
+/// provider never blocks other messages. Calls still running at the end are cancelled.
+pub fn serve(client: decide.jev.Client, defaults: decide.jev.Options) needs { decide.cli.World } fails { decide.fault.Error } {
+    let server = Server { client: client.clone(), defaults: defaults.clone(), tools: tools() }
+    let input = decide.cli.Input.stdin()
+    defer decide.cli.Input.close(move input)
+    let calls: std.sync.Channel<Call> = std.sync.Channel.unbounded()
+    let replies: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    // Running and waiting calls, and whether each was cancelled.
+    let active: std.sync.Mutex<Map<str, bool>> = std.sync.Mutex.new(Map.new())
+    let problem: Option<decide.fault.Error> = .None
+    scope {
+        let stop = std.tasks.scope_token()
+        let writer = fork { write_replies(replies) }
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..WORKERS { workers.push_linear(fork { run_calls(server, calls, replies, active) }) }
+        try { read_messages(server, mut input, calls, replies, active)? } catch { e => problem = .Some(e.clone()) }
+        stop.cancel()
+        calls.close()
+        (move workers).drain_with { move t => t.join_ok() }
+        replies.close()
+        writer.join_ok()
+    }
+    calls.release()
+    replies.release()
+    let _ = active.into_inner()
+    if problem is .Some(e) { fail e.clone() }
+}
+
+priv fn mark_cancelled(mut active: Map<str, bool>, key: str) {
+    if active.contains(key) { let _ = active.put(key.clone(), true) }
+}
+
+priv fn write_replies(replies: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    loop {
+        // After cancellation `recv` stops waiting, but queued replies are still delivered.
+        let line = replies.recv() catch { std.sync.ChannelClosed { .. } => return }
+        decide.cli.print_text(line) catch { decide.fault.Error { .. } => return }
+    }
+}
+
+priv fn send(replies: std.sync.Channel<str>, move message: decide.json.Json) {
+    let line = message.to_text(decide.json.WIRE)
+    line.push("\n")
+    let _ = replies.try_send(move line)
+}
+
+priv fn envelope(id: decide.json.Json) -> decide.json.Json {
+    let out = decide.json.object()
+    out.append("jsonrpc", decide.json.text("2.0"))
+    out.append("id", id.clone())
+    out
+}
+
+priv fn reply(replies: std.sync.Channel<str>, id: decide.json.Json, move result: decide.json.Json, stateless: bool, version: str) {
+    if stateless && result.len() > 0 {
+        let meta = decide.json.object()
+        meta.set(META_SERVER, server_info(version))
+        result.set("_meta", move meta)
+        result.set("resultType", decide.json.text("complete"))
+    }
+    let out = envelope(id)
+    out.append("result", move result)
+    send(replies, move out)
+}
+
+priv fn reply_error(replies: std.sync.Channel<str>, id: decide.json.Json, e: RpcError) {
+    let body = decide.json.object()
+    body.append("code", .Num("${e.code}"))
+    body.append("message", decide.json.text(e.message))
+    if !e.data.is_null() { body.append("data", e.data.clone()) }
+    let out = envelope(id)
+    out.append("error", move body)
+    send(replies, move out)
+}
+
+priv fn server_info(version: str) -> decide.json.Json {
+    let out = decide.json.object()
+    out.set("name", decide.json.text("decide"))
+    out.set("version", decide.json.text(version))
+    out
+}
+
+/// Tools and resources are fixed for the life of the process, so no change notices are offered.
+priv fn server_capabilities() -> decide.json.Json {
+    let out = decide.json.object()
+    for name in ["logging", "resources", "tools"] { out.set(name, decide.json.object()) }
+    out
+}
+
+priv fn read_messages(server: Server, mut input: decide.cli.Input, calls: std.sync.Channel<Call>, replies: std.sync.Channel<str>, active: std.sync.Mutex<Map<str, bool>>) needs { decide.cli.World } fails { decide.fault.Error } {
+    let ready = false
+    loop {
+        let .Some(line) = input.line(MAX_LINE)? else { return }
+        if std.text.from_utf8_lossy(line).trim().is_empty() { continue }
+        let message = decide.json.decode(line) catch { _ => fail decide.fault.failure("invalid JSON-RPC message") }
+        if message is .List(_) { fail decide.fault.failure("JSON-RPC batching is not supported") }
+        if !message.is_str("jsonrpc", "2.0") { fail decide.fault.failure("invalid JSON-RPC version; expected \"2.0\"") }
+        let .Some(method) = message.str_at("method") else { continue } // A response to nothing we sent.
+        let id = (message.get("id") ?? decide.json.Json.Null).to_owned()
+        let params = (message.get("params") ?? decide.json.Json.Null).to_owned()
+        if !(id is .Num(_)) && !(id is .Str(_)) {
+            if method == "notifications/cancelled" {
+                if params.get("requestId") is .Some(target) {
+                    let key = target.to_text(decide.json.WIRE)
+                    active.with { mut a => mark_cancelled(mut a, key) }
+                }
+            }
+            continue
+        }
+        match move try answer(server, method.to_owned(), params, mut ready) {
+            .Ok(result) => {
+                let (body, stateless) = move result
+                if body is .Obj(_) {
+                    reply(replies, id, move body, stateless, server.client.version)
+                    continue
+                }
+                let key = id.to_text(decide.json.WIRE)
+                active.with { mut a => { let _ = a.put(key.clone(), false) } }
+                let name = (params.str_at("name") ?? "").to_owned()
+                let tool = server.tools.find_index({ t => t.name == name }) ?? 0
+                let arguments = (params.get("arguments") ?? decide.json.object()).to_owned()
+                let _ = calls.try_send(Call { key, id: move id, tool, arguments: move arguments, stateless })
+            }
+            .Err(e) => reply_error(replies, id, e)
+        }
+    }
+}
+
+/// Answers everything except tool calls, for which the result is null once the tool is known.
+/// The flag says whether the request uses the stateless protocol.
+priv fn answer(server: Server, method: str, params: decide.json.Json, mut ready: bool) -> (decide.json.Json, bool) fails { RpcError } {
+    let version = server.client.version.clone()
+    let stateless = uses_stateless(params)?
+    let legacy_only = method == "initialize" || method == "ping" || method == "logging/setLevel"
+    if (stateless && legacy_only) || (!stateless && method == "server/discover") { fail unknown_method(method) }
+    if !stateless && !ready && !legacy_only {
+        fail RpcError { code: INVALID_REQUEST, message: "method \"$method\" is invalid during session initialization" }
+    }
+    let result = decide.json.object()
+    match method {
+        "initialize" => {
+            if ready { fail RpcError { code: INTERNAL, message: "duplicate \"initialize\" received" } }
+            if !params.is_object() { fail missing_params() }
+            ready = true
+            let wanted = (params.str_at("protocolVersion") ?? "").to_owned()
+            result.set("protocolVersion", .Str(if LEGACY.any({ v => v == wanted }) { wanted } else { LEGACY[0].clone() }))
+            result.set("capabilities", server_capabilities())
+            result.set("serverInfo", server_info(version))
+            result.set("instructions", decide.json.text(INSTRUCTIONS))
+        }
+        "ping" | "logging/setLevel" => {}
+        "server/discover" => {
+            result = cacheable()
+            result.set("supportedVersions", supported_versions())
+            result.set("capabilities", server_capabilities())
+            result.set("instructions", decide.json.text(INSTRUCTIONS))
+        }
+        "tools/list" => {
+            check_cursor(params)?
+            result = cacheable()
+            result.set("tools", .List([t.listing.clone() for t in server.tools]))
+        }
+        "resources/list" => {
+            check_cursor(params)?
+            result = cacheable()
+            result.set("resources", .List([skill_resource()]))
+        }
+        "resources/templates/list" => {
+            result = cacheable()
+            result.set("resourceTemplates", decide.json.list())
+        }
+        "prompts/list" => {
+            result = cacheable()
+            result.set("prompts", decide.json.list())
+        }
+        "resources/read" => {
+            if !params.is_object() { fail missing_params() }
+            let uri = (params.str_at("uri") ?? "").to_owned()
+            if uri != RESOURCE_URI {
+                let data = decide.json.object()
+                data.set("uri", .Str(uri))
+                fail RpcError { code: INVALID_PARAMS, message: "Resource not found", data: move data }
+            }
+            let contents = decide.json.object()
+            contents.set("uri", decide.json.text(RESOURCE_URI))
+            contents.set("mimeType", decide.json.text("text/markdown"))
+            contents.set("text", decide.json.text(decide.skill.TEXT))
+            result = cacheable()
+            result.set("contents", .List([move contents]))
+        }
+        "tools/call" => {
+            if !params.is_object() { fail missing_params() }
+            let name = (params.str_at("name") ?? "").to_owned()
+            if !server.tools.any({ t => t.name == name }) {
+                fail RpcError { code: INVALID_PARAMS, message: "unknown tool ${decide.json.text(name).to_text(decide.json.Style {})}" }
+            }
+            return (decide.json.Json.Null, stateless)
+        }
+        _ => fail unknown_method(method)
+    }
+    (move result, stateless)
+}
+
+priv fn unknown_method(method: str) -> RpcError {
+    RpcError { code: NOT_FOUND, message: "method not found: ${decide.json.text(method).to_text(decide.json.Style {})}" }
+}
+
+priv fn missing_params() -> RpcError {
+    RpcError { code: INVALID_REQUEST, message: "invalid request: missing required \"params\"" }
+}
+
+/// Every list fits one page, so no cursor is ever handed out.
+priv fn check_cursor(params: decide.json.Json) fails { RpcError } {
+    if !(params.str_at("cursor") ?? "").is_empty() { fail RpcError { code: INVALID_PARAMS, message: "invalid params" } }
+}
+
+priv fn supported_versions() -> decide.json.Json {
+    let out = decide.json.list()
+    out.push(decide.json.text(STATELESS))
+    for v in LEGACY { out.push(decide.json.text(v)) }
+    out
+}
+
+/// The stateless protocol names its version in each request instead of a handshake.
+priv fn uses_stateless(params: decide.json.Json) -> bool fails { RpcError } {
+    let .Some(meta) = params.get("_meta") else { return false }
+    let version = (meta.str_at(META_VERSION) ?? "").to_owned()
+    if version < STATELESS { return false }
+    match meta.get(META_CAPABILITIES) {
+        .Some(c) => if !c.is_object() { fail bad_meta() }
+        .None => fail bad_meta()
+    }
+    if version != STATELESS {
+        let data = decide.json.object()
+        data.set("supported", supported_versions())
+        data.set("requested", .Str(version))
+        fail RpcError { code: UNSUPPORTED_VERSION, message: "unsupported protocol version", data: move data }
+    }
+    true
+}
+
+priv fn bad_meta() -> RpcError {
+    RpcError { code: INVALID_PARAMS, message: "missing or invalid _meta field \"$META_CAPABILITIES\"" }
+}
+
+priv fn cacheable() -> decide.json.Json {
+    let out = decide.json.object()
+    out.set("ttlMs", decide.json.uint(0))
+    out.set("cacheScope", decide.json.text("public"))
+    out
+}
+
+priv fn skill_resource() -> decide.json.Json {
+    let out = decide.json.object()
+    out.set("uri", decide.json.text(RESOURCE_URI))
+    out.set("name", decide.json.text("decide"))
+    out.set("title", decide.json.text("Decide CLI usage skill"))
+    out.set("mimeType", decide.json.text("text/markdown"))
+    out.set("size", decide.json.uint(decide.skill.TEXT.len()))
+    out.set("description", decide.json.text("Embedded Decide CLI skill for TypeSafe AI decisions, native payloads, image localization, batches, and explicit gates. CLI guidance, not MCP argument syntax."))
+    out
+}
+
+priv fn run_calls(server: Server, calls: std.sync.Channel<Call>, replies: std.sync.Channel<str>, active: std.sync.Mutex<Map<str, bool>>) needs { std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks } {
+    loop {
+        let call = calls.recv() catch { std.sync.ChannelClosed { .. } => return }
+        run_call(server, call, replies, active)
+        active.with { mut a => { let _ = a.remove(call.key) } }
+    }
+}
+
+/// Runs one call in its own scope, so a cancellation notice stops only that call.
+priv fn run_call(server: Server, call: Call, replies: std.sync.Channel<str>, active: std.sync.Mutex<Map<str, bool>>) needs { std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks } {
+    scope {
+        let mine = std.tasks.scope_token()
+        let watcher = fork { watch_call(call.key, active, mine) }
+        reply(replies, call.id, tool_result(try run_tool(server, call)), call.stateless, server.client.version)
+        mine.cancel()
+        watcher.join_ok()
+    }
+}
+
+/// Cancels a call's scope once a notice names it; the call cancels the scope itself when done.
+priv fn watch_call(key: str, active: std.sync.Mutex<Map<str, bool>>, mine: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    while !mine.wait_timeout(CANCEL_CHECK_NS) {
+        if active.with({ a => a.lookup(key) ?? false }) { mine.cancel() }
+    }
+}
+
+priv fn tool_result(move outcome: Result<decide.json.Json, decide.fault.Error>) -> decide.json.Json {
+    let part = decide.json.object()
+    part.append("type", decide.json.text("text"))
+    let out = decide.json.object()
+    match move outcome {
+        .Ok(value) => {
+            part.append("text", .Str(value.to_text(decide.json.WIRE)))
+            out.set("structuredContent", move value)
+        }
+        .Err(e) => {
+            part.append("text", decide.json.text(e.message))
+            out.set("isError", .Bool(true))
+        }
+    }
+    out.set("content", .List([move part]))
+    out
+}
+
+priv fn run_tool(server: Server, call: Call) -> decide.json.Json needs { std.sys.Fs, std.sys.Random, http.Client } fails { decide.fault.Error } {
+    let name = server.tools[call.tool].name.clone()
+    // Schema errors can include private values, so only the contract is reported.
+    if !matches(server.tools[call.tool].input, call.arguments) {
+        fail decide.fault.usage("invalid $name arguments; follow the advertised input schema")
+    }
+    let args = call.arguments.clone()
+    let options = server.defaults.clone()
+    if args.str_at("model") is .Some(model) { options.model = model.to_owned() }
+    if name == "models" { return server.client.models(server.defaults.clone())? }
+    if name == "capabilities" { return server.client.describe(move options)? }
+    let policies: Vec<decide.decision.Policy> = []
+    if args.get("policy") is .Some(p) { policies = decide.decision.policies_from(p)? }
+    let dry_run = args.get("dryRun") is .Some(v) && v is .Bool(true)
+    let request = args.take("request") ?? decide.json.object()
+    if name != "systemone" {
+        let q = decide.json.object()
+        q.set("type", decide.json.text(name))
+        for key in ["instructions", "criteria"] { if args.take(key) is .Some(v) { q.set(key, move v) } }
+        let questions = decide.json.object()
+        questions.set("answer", move q)
+        request.set("questions", move questions)
+        for key in ["state", "assets"] { if args.take(key) is .Some(v) { request.set(key, move v) } }
+    }
+    // The caller supplied any image bytes, so previews omit them.
+    let mode: decide.decision.Mode = if dry_run { .Summary } else { .Execute }
+    decide.decision.evaluate(server.client, move request, move options, policies, mode)?.response.clone()
+}

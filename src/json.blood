@@ -1,0 +1,390 @@
+/// JSON values with exact number text and the member order and escaping of Go's encoding/json.
+namespace decide.json
+
+pub struct Member {
+    pub key: str
+    pub value: Json
+}
+
+/// Objects read from input, or built with `set`, keep their keys sorted and unique.
+/// Records built with `append` keep their declared order.
+pub enum Json {
+    Null
+    Bool(bool)
+    Num(str)
+    Str(str)
+    List(Vec<Json>)
+    Obj(Vec<Member>)
+}
+
+pub fn text(s: str) -> Json { .Str(s.clone()) }
+pub fn boolean(b: bool) -> Json { .Bool(b) }
+pub fn uint(n: u64) -> Json { .Num("$n") }
+pub fn number(n: f64) -> Json { .Num(format_f64(n)) }
+pub fn object() -> Json { .Obj([]) }
+pub fn list() -> Json { .List([]) }
+
+pub fn texts(items: [str]) -> Json {
+    let out: Vec<Json> = []
+    for item in items { out.push(text(item)) }
+    .List(move out)
+}
+
+/// Index of `key`, or where it belongs among sorted keys.
+priv fn slot(members: Vec<Member>, key: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi: u64 = members.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match members[mid].key.cmp(key) {
+            .Less => lo = mid + 1
+            .Equal => return (mid, true)
+            .Greater => hi = mid
+        }
+    }
+    (lo, false)
+}
+
+/// Inserts or replaces a member of a sorted object.
+pub fn Json.set(mut j: Json, key: str, move value: Json) {
+    match move std.mem.replace(mut j, .Null) {
+        .Obj(members) => {
+            let (at, found) = slot(members, key)
+            if found {
+                members[at].value = move value
+            } else {
+                members.insert(at, Member { key: key.clone(), value: move value }) ?? ()
+            }
+            j = .Obj(move members)
+        }
+        other => j = move other
+    }
+}
+
+/// Adds a record member after the ones already there.
+pub fn Json.append(mut j: Json, key: str, move value: Json) {
+    match move std.mem.replace(mut j, .Null) {
+        .Obj(members) => {
+            members.push(Member { key: key.clone(), value: move value })
+            j = .Obj(move members)
+        }
+        other => j = move other
+    }
+}
+
+pub fn Json.push(mut j: Json, move value: Json) {
+    match move std.mem.replace(mut j, .Null) {
+        .List(items) => {
+            items.push(move value)
+            j = .List(move items)
+        }
+        other => j = move other
+    }
+}
+
+pub fn Json.remove(mut j: Json, key: str) {
+    match move std.mem.replace(mut j, .Null) {
+        .Obj(members) => {
+            members.retain { m => m.key != key }
+            j = .Obj(move members)
+        }
+        other => j = move other
+    }
+}
+
+/// Removes the member `key` and returns its value.
+pub fn Json.take(mut j: Json, key: str) -> Option<Json> {
+    let out: Option<Json> = .None
+    match move std.mem.replace(mut j, .Null) {
+        .Obj(members) => {
+            if members.find_index({ m => m.key == key }) is .Some(at) {
+                if members.try_remove(at) is .Some(m) {
+                    let Member { value, .. } = move m
+                    out = .Some(move value)
+                }
+            }
+            j = .Obj(move members)
+        }
+        other => j = move other
+    }
+    out
+}
+
+pub fn Json.into_members(move j: Json) -> Vec<Member> {
+    match move j {
+        .Obj(members) => members
+        _ => []
+    }
+}
+
+/// The member `key`, for objects in any order.
+pub fn Json.get(j: Json, key: str) -> Option<view Json> {
+    if j is .Obj(members) {
+        for i in 0..members.len() {
+            if members[i].key == key { return .Some(members[i].value) }
+        }
+    }
+    .None
+}
+
+pub fn Json.has(j: Json, key: str) -> bool { j.get(key) is .Some(_) }
+pub fn Json.is_null(j: Json) -> bool { j is .Null }
+pub fn Json.is_object(j: Json) -> bool { j is .Obj(_) }
+
+/// True when `key` is missing or null.
+pub fn Json.lacks(j: Json, key: str) -> bool {
+    match j.get(key) {
+        .Some(v) => v.is_null()
+        .None => true
+    }
+}
+
+pub fn Json.as_str(j: Json) -> Option<view str> {
+    match j {
+        .Str(s) => .Some(s)
+        _ => .None
+    }
+}
+
+/// The text member `key`, if it is there and is text.
+pub fn Json.str_at(j: Json, key: str) -> Option<view str> {
+    match j.get(key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+pub fn Json.is_str(j: Json, key: str, want: str) -> bool {
+    match j.str_at(key) {
+        .Some(s) => s == want
+        .None => false
+    }
+}
+
+pub fn Json.len(j: Json) -> u64 {
+    match j {
+        .Obj(members) => members.len()
+        .List(items) => items.len()
+        _ => 0
+    }
+}
+
+/// A finite number, or `None` for other types and out-of-range numbers.
+pub fn Json.as_f64(j: Json) -> Option<f64> {
+    if j is .Num(raw) {
+        let n = std.num.parse_f64(raw) ?? std.f64.NAN
+        if n.is_finite() { return .Some(n) }
+    }
+    .None
+}
+
+/// Formats a float as Go's encoding/json does: the shortest digits that read back, in plain
+/// decimal from 1e-6 up to 1e21 and in scientific form outside that range.
+pub fn format_f64(n: f64) -> str {
+    if n == 0.0 { return if 1.0 / n < 0.0 { "-0" } else { "0" } }
+    let raw = ""
+    raw.push_f64_shortest_compact(n)
+    let b: [u8] = raw
+    let digits = std.bytes.Bytes.new()
+    let point: i64 = 0
+    let seen_point = false
+    let at: u64 = 0
+    let out = ""
+    if b[0] == '-' {
+        out.push("-")
+        at = 1
+    }
+    while at < b.len() && b[at] != 'e' && b[at] != 'E' {
+        if b[at] == '.' {
+            seen_point = true
+        } else {
+            digits.push_byte(b[at])
+            if !seen_point { point += 1 }
+        }
+        at += 1
+    }
+    if at < b.len() {
+        let exp: view str = raw[at + 1..]
+        point += std.num.parse_i64(if exp.starts_with("+") { exp[1..].clone() } else { exp.to_owned() }) ?? 0
+    }
+    // Normalize to digits d1 d2 .. dn with value 0.d1d2..dn * 10^point.
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.view_of()[from] == '0' {
+        from += 1
+        point -= 1
+    }
+    let to = digits.len()
+    while to > from + 1 && digits.view_of()[to - 1] == '0' { to -= 1 }
+    let d = std.text.from_utf8_lossy(digits.view_of()[from..to])
+    let exponent = point - 1
+    if exponent < -6 || exponent >= 21 {
+        out.push(d[..1])
+        if d.len() > 1 {
+            out.push(".")
+            out.push(d[1..])
+        }
+        out.push(if exponent < 0 { "e-" } else { "e+" })
+        out.push_i64(if exponent < 0 { 0 - exponent } else { exponent })
+        return out
+    }
+    if point <= 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (0 - point).to_u64()))
+        out.push(d)
+        return out
+    }
+    let whole = point.to_u64()
+    if whole >= d.len() {
+        out.push(d)
+        out.push(std.text.repeat("0", whole - d.len()))
+    } else {
+        out.push(d[..whole])
+        out.push(".")
+        out.push(d[whole..])
+    }
+    out
+}
+
+pub enum DecodeError { NotUtf8, Invalid, Trailing }
+
+/// Reads exactly one JSON value.
+pub fn decode(bytes: [u8]) -> Json fails { DecodeError } {
+    if !std.bytes.is_valid_utf8(bytes) { fail .NotUtf8 }
+    let p = std.json.Pull.new(bytes)
+    let value = read(mut p) catch { std.json.Bad { .. } => fail DecodeError.Invalid }
+    for i in p.offset()..bytes.len() {
+        let c = bytes[i]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' { fail .Trailing }
+    }
+    value
+}
+
+priv fn read(mut p: std.json.Pull) -> Json fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => {
+            p.read_null()?
+            .Null
+        }
+        .Bool => .Bool(p.read_bool()?)
+        .Number => .Num(std.text.from_utf8_lossy(p.read_raw()?))
+        .Str => .Str(p.read_str()?)
+        .Array => {
+            let items: Vec<Json> = []
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { items.push(read(mut p)?) }
+            .List(move items)
+        }
+        .Object => {
+            let out = object()
+            p.enter_object()?
+            while p.next_field_key()? is .Some(raw) {
+                let key = std.json.key_str(raw)?
+                out.set(key, read(mut p)?)
+            }
+            out
+        }
+    }
+}
+
+/// `escape_html` matches Go's json.Marshal; without it, SetEscapeHTML(false).
+@derive(Copy)
+pub struct Style {
+    pub escape_html: bool = false
+    pub pretty: bool = false
+}
+
+pub const WIRE: Style = Style { escape_html: true }
+
+pub fn Json.encode(j: Json, style: Style) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write(j, style, 0, mut out)
+    out
+}
+
+pub fn Json.to_text(j: Json, style: Style) -> str {
+    std.text.from_utf8_lossy(j.encode(style))
+}
+
+priv fn newline(style: Style, depth: u64, mut out: std.bytes.Bytes) {
+    if !style.pretty { return }
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+priv fn write(j: Json, style: Style, depth: u64, mut out: std.bytes.Bytes) {
+    match j {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Num(raw) => out.push_str(raw)
+        .Str(s) => write_str(s, style.escape_html, mut out)
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                newline(style, depth + 1, mut out)
+                write(items[i], style, depth + 1, mut out)
+            }
+            if items.len() > 0 { newline(style, depth, mut out) }
+            out.push_byte(']')
+        }
+        .Obj(members) => {
+            out.push_byte('{')
+            for i in 0..members.len() {
+                if i > 0 { out.push_byte(',') }
+                newline(style, depth + 1, mut out)
+                write_str(members[i].key, style.escape_html, mut out)
+                out.push_byte(':')
+                if style.pretty { out.push_byte(' ') }
+                write(members[i].value, style, depth + 1, mut out)
+            }
+            if members.len() > 0 { newline(style, depth, mut out) }
+            out.push_byte('}')
+        }
+    }
+}
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+
+priv fn push_unicode(c: u8, mut out: std.bytes.Bytes) {
+    out.push_str("\\u00")
+    out.push_byte(HEX[(c >> 4).to_u64()])
+    out.push_byte(HEX[(c & 15).to_u64()])
+}
+
+/// Copies plain runs whole and escapes what Go escapes, U+2028 and U+2029 included.
+priv fn write_str(s: str, escape_html: bool, mut out: std.bytes.Bytes) {
+    let b: [u8] = s
+    out.push_byte('"')
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let html = escape_html && (c == '<' || c == '>' || c == '&')
+        let line = c == 0xe2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9)
+        if c >= 32 && c != '"' && c != '\\' && !html && !line {
+            i += 1
+            continue
+        }
+        out.push_bytes(b[start..i])
+        if line {
+            out.push_str(if b[i + 2] == 0xa8 { "\\u2028" } else { "\\u2029" })
+            i += 3
+            start = i
+            continue
+        }
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            8 => out.push_str("\\b")
+            12 => out.push_str("\\f")
+            _ => push_unicode(c, mut out)
+        }
+        i += 1
+        start = i
+    }
+    out.push_bytes(b[start..])
+    out.push_byte('"')
+}

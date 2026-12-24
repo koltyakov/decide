@@ -1,0 +1,20 @@
+/// Decide: typed model decisions for agent workflows.
+///
+/// Blood's TLS (`tls`, `tls.io`) is unaudited pre-alpha code. See "Limits and trust" in README.md before sending real keys.
+Package {
+    name: "decide"
+    version: "0.1.0"
+    entry: "decide.main"
+    toolchain: "0.0.22"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

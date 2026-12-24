@@ -1,0 +1,228 @@
+namespace decide.jev
+
+/// The native System One contract of a provider, not its unrelated media APIs.
+pub struct Capabilities {
+    /// none, multipart, base64 or parts; multipart also accepts inline assets.
+    pub images: str = "none"
+    pub box: bool = false
+    pub long_context: bool = false
+    pub models: bool = false
+    pub compression: bool = false
+}
+
+pub struct Provider {
+    pub name: str
+    pub endpoint: str = ""
+    pub key_env: str
+    pub model: str
+    pub family: str = "jev"
+    /// Published decision models of mixed-family routes, sorted by model.
+    model_families: Vec<(str, str)> = []
+    /// Set for open catalogs, which accept models outside `model_families`.
+    other_family: str = ""
+    pub capabilities: Capabilities
+}
+
+pub const PROVIDER_NAMES: [str; 12] = [
+    "aimlapi", "clef", "cloudflare", "custom", "digitalocean", "llmgateway",
+    "ngrok", "official", "opencode", "opencode-go", "openrouter", "vercel",
+]
+
+priv fn full_capabilities() -> Capabilities {
+    Capabilities { images: "multipart", box: true, long_context: true, models: true, compression: true }
+}
+
+pub fn lookup(name: str) -> Provider fails { decide.fault.Error } {
+    match name {
+        "official" => Provider {
+            name: "official", endpoint: "https://api.typesafe.ai/v1/systemone", key_env: "TYPESAFE_API_KEY"
+            model: "jev-latest", capabilities: full_capabilities()
+        }
+        "vercel" => Provider {
+            name: "vercel", endpoint: "https://ai-gateway.vercel.sh/v4/ai/evaluation-model"
+            key_env: "AI_GATEWAY_API_KEY", model: "typesafe-ai/jev-1.14.0", capabilities: Capabilities {}
+        }
+        "openrouter" => Provider {
+            name: "openrouter", endpoint: "https://openrouter.ai/api/alpha/decisions", key_env: "OPENROUTER_API_KEY"
+            model: "~typesafe/jev-latest"
+            model_families: [
+                ("cloudflare/clef", "clef"), ("cloudflare/clef-flash", "clef"), ("cloudflare/clef-omni", "clef")
+                ("google/gemini-decision-1", "gemini-decision"), ("openai/gpt-6-luna-decisions", "gpt-luna")
+                ("typesafe/jev", "jev"), ("typesafe/jev-1.13", "jev"), ("typesafe/jev-1.14", "jev")
+                ("~typesafe/jev-latest", "jev")
+            ]
+            other_family: "decision", capabilities: Capabilities { images: "parts", box: true, models: true }
+        }
+        "opencode" => Provider {
+            name: "opencode", endpoint: "https://opencode.ai/inference/systemone/v1/systemone"
+            key_env: "OPENCODE_API_KEY", model: "jev-1.14"
+            model_families: [
+                ("gemini-decision-1", "gemini-decision"), ("gpt-6-luna-decision", "gpt-luna"), ("jev-1.13", "jev")
+                ("jev-1.13-free", "jev"), ("jev-1.14", "jev")
+            ]
+            capabilities: Capabilities { models: true }
+        }
+        "opencode-go" => Provider {
+            name: "opencode-go", endpoint: "https://opencode.ai/inference/go/systemone/v1/systemone"
+            key_env: "OPENCODE_API_KEY", model: "jev-1.14"
+            model_families: [
+                ("gemini-decision-1", "gemini-decision"), ("gpt-6-luna-decision", "gpt-luna"), ("jev-1.14", "jev")
+            ]
+            capabilities: Capabilities { models: true }
+        }
+        "ngrok" => Provider {
+            name: "ngrok", endpoint: "https://gateway.ngrok.ai/v1/systemone", key_env: "NGROK_AI_GATEWAY_API_KEY"
+            model: "jev-latest", capabilities: Capabilities {}
+        }
+        "llmgateway" => Provider {
+            name: "llmgateway", endpoint: "https://api.llmgateway.io/v1/systemone", key_env: "LLM_GATEWAY_API_KEY"
+            model: "jev-latest", capabilities: Capabilities { images: "base64", box: true, models: true }
+        }
+        "digitalocean" => Provider {
+            name: "digitalocean", endpoint: "https://inference.do-ai.run/v1/systemone"
+            key_env: "DIGITALOCEAN_MODEL_ACCESS_KEY", model: "typesafe-jev-1.13.0"
+            capabilities: Capabilities { models: true }
+        }
+        "aimlapi" => Provider {
+            name: "aimlapi", endpoint: "https://api.aimlapi.com/v1/decisions", key_env: "AIMLAPI_KEY"
+            model: "typesafe/jev", capabilities: Capabilities { images: "base64", box: true }
+        }
+        "custom" => Provider {
+            name: "custom", key_env: "DECIDE_API_KEY", model: "jev-latest", family: "custom"
+            capabilities: full_capabilities()
+        }
+        "cloudflare" => Provider {
+            name: "cloudflare", key_env: "CLOUDFLARE_API_TOKEN", model: "typesafe/jev"
+            capabilities: Capabilities { images: "base64" }
+        }
+        "clef" => Provider {
+            name: "clef", key_env: "CLOUDFLARE_API_TOKEN", model: "clef-flash", family: "clef"
+            capabilities: Capabilities {}
+        }
+        _ => {
+            let names = std.text.join(PROVIDER_NAMES.to_vec(), ", ")
+            fail decide.fault.usage("provider must be one of: $names")
+        }
+    }
+}
+
+/// The model's family, or empty text when a closed catalog does not list it.
+pub fn Provider.family_for(p: Provider, model: str) -> str {
+    if p.model_families.is_empty() { return p.family.clone() }
+    for entry in p.model_families {
+        if entry.0 == model { return entry.1.clone() }
+    }
+    p.other_family.clone()
+}
+
+/// Keeps a pinned older model from inheriting newer model features.
+pub fn Provider.capabilities_for(p: Provider, model: str) -> Capabilities {
+    let c = p.capabilities.clone()
+    if !p.model_families.is_empty() && p.family_for(model) != "jev" {
+        c.images = "none"
+        c.box = false
+    }
+    match model {
+        "jev-1.13" | "jev-1.13.0" | "typesafe/jev-1.13" | "typesafe/jev-1.13.0" | "typesafe-ai/jev-1.13.0" | "typesafe-jev-1.13.0" => c.box = false
+        _ => {}
+    }
+    c
+}
+
+pub fn Capabilities.to_json(c: Capabilities) -> decide.json.Json {
+    let out = decide.json.object()
+    out.append("images", decide.json.text(c.images))
+    out.append("box", .Bool(c.box))
+    out.append("longContext", .Bool(c.long_context))
+    out.append("models", .Bool(c.models))
+    out.append("compression", if c.compression { decide.json.texts(["gzip", "x-gzip", "zstd"]) } else { decide.json.list() })
+    out
+}
+
+/// Settings of one call. Empty text means unset.
+pub struct Options {
+    pub provider: str = ""
+    pub model: str = ""
+    pub default_model: str = ""
+    pub endpoint: str = ""
+    pub images: bool = false
+    pub long_context: bool = false
+    pub compression: str = ""
+    pub attachments: Vec<Attachment> = []
+}
+
+/// Uses the fully resolved decision URL, never a catalog URL.
+pub fn Options.target(o: Options) -> decide.credentials.Target fails { decide.fault.Error } {
+    let p = lookup(o.provider)?
+    decide.credentials.Target {
+        provider: o.provider.clone(), key_env: p.key_env.clone(), endpoint: o.endpoint.clone()
+        default_endpoint: p.endpoint.clone()
+    }
+}
+
+/// The environment layer of the flag > environment > saved > built-in precedence.
+pub fn env_text(env: std.sys.EnvMap, name: str) -> str { env.get(name) ?? "" }
+
+pub fn env_endpoint(env: std.sys.EnvMap, provider: str) -> str {
+    match provider {
+        "custom" => env_text(env, "DECIDE_ENDPOINT")
+        "official" => env_text(env, "TYPESAFE_API_URL")
+        _ => ""
+    }
+}
+
+priv fn is_account(s: str) -> bool {
+    s.len() == 32 && std.bytes.of_str(s).view_of().all { b => std.text.is_ascii_hexdigit(b) }
+}
+
+/// The model by request > environment > saved > built-in precedence, unless one is set.
+pub fn Options.effective_model(o: Options, request: decide.json.Json, env: std.sys.EnvMap) -> str fails { decide.fault.Error } {
+    let model = o.model.clone()
+    if model.is_empty() {
+        if request.get("model") is .Some(value) {
+            if !nonempty(value) { fail decide.fault.usage("model must be a non-empty string") }
+            model = (value.as_str() ?? "").to_owned()
+        } else if o.provider == "custom" {
+            model = env_text(env, "DECIDE_MODEL")
+        }
+    }
+    if model.is_empty() { model = o.default_model.clone() }
+    if model.is_empty() { lookup(o.provider)?.model.clone() } else { model }
+}
+
+/// Fills every unset option and checks the result against the provider.
+pub fn Options.resolve(move o: Options, request: decide.json.Json, env: std.sys.EnvMap) -> Options fails { decide.fault.Error } {
+    if o.provider.is_empty() { o.provider = env_text(env, "DECIDE_PROVIDER") }
+    if o.provider.is_empty() { o.provider = "official" }
+    let p = lookup(o.provider)?
+    o.model = o.effective_model(request, env)?
+    if o.model.trim().is_empty() { fail decide.fault.usage("model must be a non-empty string") }
+    if p.family_for(o.model).is_empty() {
+        let names = std.text.join([entry.0.clone() for entry in p.model_families], ", ")
+        fail decide.fault.usage("${o.provider} decision model must be one of: $names")
+    }
+    if o.provider == "cloudflare" && (o.model != "typesafe/jev" || o.endpoint.contains("/ai/run/@cf/cloudflare/clef")) {
+        fail decide.fault.usage("cloudflare targets Jev as typesafe/jev; for clef or clef-flash use --provider clef")
+    }
+    if o.provider == "clef" && o.model != "clef" && o.model != "clef-flash" && o.model != "clef-omni" {
+        fail decide.fault.usage("clef supports clef, clef-flash, and clef-omni; for Jev use --provider cloudflare")
+    }
+    if o.endpoint.is_empty() { o.endpoint = default_endpoint(o, p, env)? }
+    decide.credentials.validate_endpoint(o.endpoint)?
+    if o.compression.is_empty() { o.compression = "none" }
+    validate_compression(o.compression, p.capabilities_for(o.model))?
+    o
+}
+
+priv fn default_endpoint(o: Options, p: Provider, env: std.sys.EnvMap) -> str fails { decide.fault.Error } {
+    if o.provider == "cloudflare" || o.provider == "clef" {
+        let account = env_text(env, "CLOUDFLARE_ACCOUNT_ID")
+        if !is_account(account) {
+            fail decide.fault.usage("${o.provider} requires CLOUDFLARE_ACCOUNT_ID with 32 hexadecimal characters")
+        }
+        let run = "https://api.cloudflare.com/client/v4/accounts/$account/ai/run"
+        return if o.provider == "clef" { "$run/@cf/cloudflare/${o.model}" } else { run }
+    }
+    let from_env = env_endpoint(env, o.provider)
+    if from_env.is_empty() { p.endpoint.clone() } else { from_env }
+}

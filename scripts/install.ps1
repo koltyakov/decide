@@ -20,6 +20,7 @@ if (-not $arch) {
 }
 switch ($arch) { { $_ -in 'x64', 'amd64' } { $arch = 'amd64' }; 'arm64' { }; default { throw "Unsupported architecture: $arch" } }
 $asset = "decide_windows_$arch.exe"
+$lastBuild = if ($arch -eq 'arm64') { ". The last one is in v0.2.3: set `$env:DECIDE_VERSION = 'v0.2.3'" } else { '' }
 
 function Test-Version([string]$value) {
     return $value -match '\A[A-Za-z0-9][A-Za-z0-9_.+-]*\z' -and -not $value.Contains('..')
@@ -58,7 +59,7 @@ try {
     $checksums = Join-Path $tmp 'checksums.txt'
     Invoke-WebRequest "$base/checksums.txt" -OutFile $checksums -UseBasicParsing
     $expected = @(Get-Content $checksums | Where-Object { $_ -match "^[a-f0-9]{64}  $([regex]::Escape($asset))$" })
-    if ($expected.Count -eq 0) { throw "Binary checksum missing for $asset in $version" }
+    if ($expected.Count -eq 0) { throw "decide $version has no build for windows/$arch$lastBuild" }
     if ($expected.Count -gt 1) { throw "Duplicate binary checksum for $asset" }
     $binary = Join-Path $tmp 'decide.exe'
     Invoke-WebRequest "$base/$asset" -OutFile $binary -UseBasicParsing

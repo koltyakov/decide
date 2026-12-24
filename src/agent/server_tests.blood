@@ -1,0 +1,49 @@
+namespace decide.agent
+
+/// Serves the given messages until stdin ends and returns the replies by request id.
+priv fn converse(lines: [str]) -> Map<str, decide.json.Json> needs { std.sys.Clock, std.sys.Random, std.sys.Tty, std.tasks.Tasks } fails { std.Malformed, decide.json.DecodeError } {
+    provide {
+        std.sys.MemFs
+        std.sys.Poll.Test
+        std.sys.Process.Test
+        std.sys.Stdio.Capture
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        for line in lines { std.sys.Stdio.Capture.feed_text("$line\n") }
+        let client = decide.jev.Client { store: "/none.json", env: std.sys.EnvMap.empty(), version: "test" }
+        serve(client, decide.jev.Options { provider: "official" }) ?? ()
+        let replies: Map<str, decide.json.Json> = Map.new()
+        for line in std.sys.Stdio.Capture.stdout_text()?.trim().split("\n") {
+            let reply = decide.json.decode(line)?
+            replies.put((reply.get("id") ?? decide.json.Json.Null).to_text(decide.json.WIRE), reply.clone())
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        replies
+    }
+}
+
+const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+
+priv fn text_in(replies: Map<str, decide.json.Json>, id: str) -> str {
+    match replies.lookup_str(id) {
+        .Some(reply) => reply.to_text(decide.json.WIRE)
+        .None => ""
+    }
+}
+
+test "listing tools and reading the skill need no key or network" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Tty.Live, std.tasks.PoolTasks } {
+        let r = converse([
+            HELLO
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"decide://skills/decide\"}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope\"}"
+        ])?
+        assert text_in(r, "1").contains("\"protocolVersion\":\"2025-06-18\"")
+        for name in ["noul", "choice", "score", "box", "systemone", "models", "capabilities"] {
+            assert text_in(r, "2").contains("\"name\":\"$name\"")
+        }
+        assert text_in(r, "3").contains("name: decide")
+        assert text_in(r, "4").contains("-32601")
+    }
+}

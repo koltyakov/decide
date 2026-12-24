@@ -21,14 +21,9 @@ if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) {
 const endpoint = `https://appstoreconnect.apple.com/notary/v2/submissions/${id}`;
 const deadline = Date.now() + 60 * 60_000;
 const archive = required('SUBMISSION_SHA256');
-const hashes = required('CODE_HASHES').split(',');
-if (
-  !/^[a-f0-9]{64}$/.test(archive) ||
-  hashes.length !== 2 ||
-  hashes[0] === hashes[1] ||
-  !hashes.every((hash) => /^[a-f0-9]{40}$/.test(hash))
-) {
-  throw new Error('Missing or invalid archive or code hashes');
+const codeHash = required('CODE_HASH');
+if (!/^[a-f0-9]{64}$/.test(archive) || !/^[a-f0-9]{40}$/.test(codeHash)) {
+  throw new Error('Missing or invalid archive or code hash');
 }
 
 /** @param {Record<string, string | number>} fields @returns {string} */
@@ -46,8 +41,8 @@ function token() {
   return `${payload}.${signature.toString('base64url')}`;
 }
 
-/** Check both tickets against the exact bytes submitted by the signing job. @returns {Promise<void>} */
-async function verifyTickets() {
+/** Check the ticket against the exact bytes submitted by the signing job. @returns {Promise<void>} */
+async function verifyTicket() {
   const response = await fetch(`${endpoint}/logs`, {
     headers: { Authorization: `Bearer ${token()}` },
     redirect: 'error',
@@ -64,8 +59,8 @@ async function verifyTickets() {
   if (log?.jobId !== id || log.status !== 'Accepted' || log.sha256 !== archive)
     throw new Error(`Apple log does not match accepted archive ${id}`);
   const tickets = new Set(log.ticketContents?.map((/** @type {{cdhash: string}} */ t) => t.cdhash));
-  if (!hashes.every((hash) => tickets.has(hash))) throw new Error(`Missing Apple ticket for ${id}`);
-  console.log(`Apple accepted ${id} and issued both tickets.`);
+  if (!tickets.has(codeHash)) throw new Error(`Missing Apple ticket for ${id}`);
+  console.log(`Apple accepted ${id} and issued its ticket.`);
 }
 
 /** @returns {Promise<void>} */
@@ -81,7 +76,7 @@ async function waitForApple() {
       if (data?.id !== id) throw new Error('Apple returned a different submission');
       const status = data.attributes?.status;
       if (status === 'Accepted') {
-        return verifyTickets();
+        return verifyTicket();
       }
       if (status !== 'In Progress') {
         throw new Error(

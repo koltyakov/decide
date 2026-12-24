@@ -1,0 +1,93 @@
+namespace decide.jev
+
+const ACCOUNT: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const ANSWER: str = "{\"model\":\"m\",\"answers\":{\"answer\":{\"type\":\"noul\",\"noul\":0.8}}}"
+
+priv struct Sent {
+    result: Result<decide.json.Json, decide.fault.Error>
+    url: str
+    authorization: str
+    body: str
+    calls: u64
+}
+
+priv fn ask(move request: decide.json.Json, move options: Options, status: u16, reply: str) -> Sent needs { std.sys.Random } fails { std.Malformed, decide.fault.Error } {
+    let p = lookup(options.provider)?
+    let env = std.sys.EnvMap.from([("CLOUDFLARE_ACCOUNT_ID", ACCOUNT), (p.key_env, "key-for-${p.name}")])?
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, status, reply)
+        let client = Client { store: "/none.json", env: env, version: "test" }
+        let result = try client.evaluate(move request, move options)
+        let sent = Sent { result: move result, url: "", authorization: "", body: "", calls: http.ClientStubCtrl.request_count() }
+        for r in http.ClientStubCtrl.requests() {
+            sent.url = r.url.clone()
+            sent.authorization = r.headers.get("authorization") ?? ""
+            if r.body is .Bytes { data } { sent.body = std.text.from_utf8_lossy(data) }
+        }
+        sent
+    }
+}
+
+priv fn yes_no(state: str) -> decide.json.Json { question("noul", decide.json.text(state), decide.json.text("Q?")) }
+
+test "each provider gets its own route, model and key" {
+    provide { std.sys.Random.Live } {
+        let accounts = "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/ai/run"
+        for (name, model, url) in [
+            ("official", "jev-latest", "https://api.typesafe.ai/v1/systemone")
+            ("digitalocean", "typesafe-jev-1.13.0", "https://inference.do-ai.run/v1/systemone")
+            ("opencode-go", "jev-1.14", "https://opencode.ai/inference/go/systemone/v1/systemone")
+            ("opencode", "jev-1.14", "https://opencode.ai/inference/systemone/v1/systemone")
+            ("llmgateway", "jev-latest", "https://api.llmgateway.io/v1/systemone")
+            ("ngrok", "jev-latest", "https://gateway.ngrok.ai/v1/systemone")
+            ("aimlapi", "typesafe/jev", "https://api.aimlapi.com/v1/decisions")
+            ("cloudflare", "typesafe/jev", accounts.clone())
+            ("clef", "clef-flash", "$accounts/@cf/cloudflare/clef-flash")
+        ] {
+            let reply = if name == "clef" { "{\"success\":true,\"result\":$ANSWER}" } else { ANSWER }
+            let sent = ask(yes_no("s"), Options { provider: name.clone() }, 200, reply)?
+            assert sent.url == url && sent.authorization == "Bearer key-for-$name"
+            assert sent.body.contains("\"model\":\"$model\"") && sent.body.contains("\"instructions\":\"Q?\"")
+            assert sent.calls == 1 && sent.result is .Ok(_)
+        }
+    }
+}
+
+test "malformed answers fail closed and nothing is retried" {
+    provide { std.sys.Random.Live } {
+        for reply in ["null", "[]", "{}", "not json", "$ANSWER {}", "{\"answers\":{}}", "{\"answers\":{\"answer\":{\"noul\":2}}}", "{\"answers\":{\"answer\":{\"noul\":\"0.5\"}}}", "{\"answers\":{\"answer\":{\"noul\":0.8,\"type\":\"choice\"}}}"] {
+            let sent = ask(yes_no("s"), Options { provider: "official" }, 200, reply)?
+            assert sent.result is .Err(_) && sent.calls == 1
+        }
+        for status in [302u16, 401, 429, 500, 503] {
+            let sent = ask(yes_no("s"), Options { provider: "official" }, status, "secret detail")?
+            assert sent.calls == 1
+            assert sent.result.err() is .Some(e) && !e.message.contains("secret detail")
+        }
+    }
+}
+
+priv fn png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255)
+    image.png.encode(image.Image { w: w, h: h, pixels: move pixels })?
+}
+
+test "images need an opt-in, a supporting provider and valid pixels" {
+    provide { std.sys.Random.Live } {
+        let good = png(300, 300)?
+        for (provider, images, accepted) in [("official", true, true), ("official", false, false), ("vercel", true, false), ("cloudflare", true, true)] {
+            let options = Options { provider: provider.clone(), images: images, attachments: [load_image("photo", good.clone())?] }
+            let sent = ask(yes_no("photo"), move options, 200, ANSWER)?
+            assert (sent.result is .Ok(_)) == accepted
+            assert sent.calls == if accepted { 1 } else { 0 }
+        }
+        let cut = good[..good.len() / 2].to_vec()
+        for bad in [b"not an image".to_vec(), png(100, 300)?, png(300, 1569)?, cut] {
+            let loaded = try load_image("photo", bad.clone())
+            if move loaded is .Ok(attachment) {
+                let options = Options { provider: "official", images: true, attachments: [move attachment] }
+                assert ask(yes_no("photo"), move options, 200, ANSWER)?.calls == 0
+            }
+        }
+    }
+}

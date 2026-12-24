@@ -1,0 +1,34 @@
+namespace decide.cli
+
+priv fn complaint(line: [str]) -> str {
+    match move try parse(line, commands()) {
+        .Ok(_) => ""
+        .Err(e) => e.message
+    }
+}
+
+test "flags may come before the command and repeat" {
+    let a = parse(["--pretty", "choice", "--is", "a", "--is=b", "--timeout", "1m30s"], commands())?
+    assert commands()[a.command].path == "choice"
+    assert a.on("pretty") && a.list("is") == ["a", "b"]
+    assert a.duration_ns("timeout", 0) == 90_000_000_000
+    assert !a.changed("model")
+}
+
+test "mistakes read as they do from Cobra" {
+    assert complaint(["noul", "--bogus"]) == "unknown flag: --bogus"
+    assert complaint(["noul", "--state"]) == "flag needs an argument: --state"
+    assert complaint(["noul", "--at-least", "x"]) == "invalid argument \"x\" for \"--at-least\" flag: must be a number"
+}
+
+test "numbers and durations follow Go's syntax" {
+    assert parse_number(".5") == .Some(0.5)
+    assert parse_number("5e-1") == .Some(0.5)
+    for text in ["", "1e999", "1_", "0x1", " 1", "é"] { assert parse_number(text) is .None }
+    assert parse_int("0x10") == .Some(16)
+    assert parse_int("010") == .Some(8)
+    assert parse_duration("1h2m3.5s") == .Some(3_723_500_000_000)
+    for text in ["", "5", "1 s", "s", "2562048h"] { assert parse_duration(text) is .None }
+    assert format_duration(90_000_000_000) == "1m30s"
+    assert format_duration(1_500_000) == "1.5ms"
+}

@@ -1,0 +1,22 @@
+namespace decide.skill
+
+test "the embedded skill matches skills/decide/SKILL.md" {
+    provide { std.sys.SystemFs } {
+        // `blood run tools/embed_skill.blood` brings them back together.
+        assert std.sys.Fs.read_text("skills/decide/SKILL.md")? == TEXT
+    }
+    assert TEXT.contains(decide.installation.MANAGED_MARKER)
+}
+
+test "agents can discover the skill" {
+    let parts = TEXT.split("---")
+    assert parts[0] == "" && parts[1].contains("\nname: decide\n") && !parts[1].contains("disable-model-invocation")
+    let description = ""
+    for line in parts[1].split("\n") {
+        if line.starts_with("description: ") { description = line[13..].clone() }
+    }
+    assert description.len() > 0 && description.len() <= 1024
+    for trigger in ["decide", "Jev", "TypeSafe AI", "classification", "routing", "verification", "noul", "choice", "score", "box"] {
+        assert description.contains(trigger)
+    }
+}

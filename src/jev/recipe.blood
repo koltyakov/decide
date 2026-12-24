@@ -1,0 +1,205 @@
+namespace decide.jev
+
+/// One encoded request. It holds no credentials.
+pub struct Prepared {
+    pub questions: decide.json.Json
+    payload: decide.json.Json
+    pub provider: str
+    model: str
+    pub endpoint: str
+    compression: str
+    headers: Vec<Header>
+    body: Vec<u8>
+    uncompressed_bytes: u64
+    uploads: decide.json.Json
+    pub target: decide.credentials.Target
+}
+
+/// The exact wire payload and bounded upload metadata, never credentials. A summary replaces
+/// inline image bytes with their decoded size; every other member and size stays the same.
+pub fn Prepared.preview(p: Prepared, summary: bool) -> decide.json.Json {
+    let headers = decide.json.object()
+    for h in p.headers { headers.set(h.name, .List([decide.json.text(h.value)])) }
+    let out = decide.json.object()
+    out.set("provider", decide.json.text(p.provider))
+    out.set("endpoint", decide.json.text(p.endpoint))
+    out.set("model", decide.json.text(p.model))
+    out.set("headers", move headers)
+    out.set("bodyBytes", decide.json.uint(p.body.len()))
+    out.set("uncompressedBodyBytes", decide.json.uint(p.uncompressed_bytes))
+    out.set("compression", decide.json.text(p.compression))
+    out.set("uploads", p.uploads.clone())
+    let request = p.payload.clone()
+    if summary {
+        if p.provider == "cloudflare" {
+            if request.take("input") is .Some(input) { request.set("input", omit_image_data(move input)) }
+        } else {
+            request = omit_image_data(move request)
+        }
+    }
+    out.set("request", move request)
+    out
+}
+
+/// A validated request whose state is supplied per call. Questions, assets and provider rules are
+/// checked, and images decoded, once. Concurrent calls may share a recipe.
+pub struct Recipe {
+    base: decide.json.Json
+    pub options: Options
+    capabilities: Capabilities
+    matcher: Option<Matcher>
+    /// Asset references not found in the questions.
+    pending: Set<str>
+    images: bool
+    box: bool
+}
+
+/// Validates and binds everything except state, without credentials or network access.
+pub fn Recipe.new(move payload: decide.json.Json, move options: Options, env: std.sys.EnvMap) -> Recipe fails { decide.fault.Error } {
+    if !payload.is_object() { fail decide.fault.usage("request must be a JSON object with named questions") }
+    if payload.encode(decide.json.WIRE).len() > MAX_BYTES { fail decide.fault.usage("request is not JSON or exceeds 32 MiB") }
+    validate_recipe(payload)?
+    let o = (move options).resolve(payload, env)?
+    payload.set("model", decide.json.text(o.model))
+    let capabilities = lookup(o.provider)?.capabilities_for(o.model)
+    let images = !payload.lacks("assets") || o.attachments.len() > 0
+    if checks_media_parts(o.provider) {
+        // Option names are keys, not media content or image-part attributes.
+        if payload.get("questions") is .Some(questions) {
+            each_question_value(questions) { v => if native_images(v, o.provider, capabilities.images)? { images = true } }?
+        }
+    }
+    validate_provider(payload, o, capabilities, images)?
+    let rules = match o.provider {
+        "openrouter" => OPENROUTER_RULES
+        "aimlapi" | "cloudflare" => ImageRules { inline: capabilities.images == "base64", minimum: 256 }
+        _ => ImageRules { inline: capabilities.images == "base64" || capabilities.images == "parts" }
+    }
+    let refs = bind_assets(mut payload, mut o.attachments, rules)?
+    let pending: Set<str> = Set.new()
+    for r in refs { pending.insert(r.clone()) }
+    let matcher: Option<Matcher> = .None
+    if refs.len() > 0 {
+        let m = Matcher.new(refs, o.provider == "openrouter")
+        if payload.get("questions") is .Some(questions) { each_question_value(questions) { v => m.collect(v, mut pending) } }
+        matcher = .Some(move m)
+    }
+    let box = has_box(payload)
+    payload.remove("state")
+    Recipe { base: move payload, options: move o, capabilities: move capabilities, matcher: move matcher, pending: move pending, images, box }
+}
+
+pub fn Recipe.questions(r: Recipe) -> decide.json.Json { (r.base.get("questions") ?? decide.json.Json.Null).to_owned() }
+
+/// Validates state and encodes one request from the recipe.
+pub fn Recipe.prepare(r: Recipe, move state: decide.json.Json) -> Prepared needs { std.sys.Random } fails { decide.fault.Error } {
+    validate_state(state)?
+    let images = r.images
+    if checks_media_parts(r.options.provider) && native_images(state, r.options.provider, r.capabilities.images)? { images = true }
+    validate_images(r.options, r.capabilities, images, r.box)?
+    if r.pending.len() > 0 {
+        let pending = r.pending.clone()
+        if r.matcher is .Some(m) { m.collect(state, mut pending) }
+        if pending.len() > 0 {
+            fail decide.fault.usage("every asset must be referenced as a whole token in state, instructions, or criteria")
+        }
+    }
+    let payload = r.base.clone()
+    payload.set("state", move state)
+    let headers: Vec<Header> = []
+    let wire = provider_request(move payload, r.options, r.matcher, mut headers)?
+    let body = wire.encode(decide.json.WIRE).into_vec()
+    let content_type = "application/json"
+    if r.options.attachments.len() > 0 && r.capabilities.images == "multipart" {
+        let boundary = random_hex(30)?
+        body = multipart_body(body, r.options.attachments, boundary)?
+        content_type = "multipart/form-data; boundary=$boundary"
+    }
+    if body.len() > MAX_BYTES { fail decide.fault.usage("request exceeds 32 MiB") }
+    push_header(mut headers, "Content-Type", content_type)
+    let size = body.len()
+    let encoded = compress_body(move body, r.options.compression)?
+    if r.options.compression != "none" { push_header(mut headers, "Content-Encoding", r.options.compression) }
+    let uploads = decide.json.list()
+    for a in r.options.attachments {
+        let upload = decide.json.object()
+        upload.set("reference", decide.json.text(a.reference))
+        upload.set("format", decide.json.text(a.format))
+        upload.set("bytes", decide.json.uint(a.data.len()))
+        uploads.push(move upload)
+    }
+    Prepared {
+        questions: r.questions(), payload: move wire, provider: r.options.provider.clone(), model: r.options.model.clone()
+        endpoint: r.options.endpoint.clone(), compression: r.options.compression.clone(), headers: move headers
+        body: move encoded, uncompressed_bytes: size, uploads: move uploads, target: r.options.target()?
+    }
+}
+
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { decide.fault.Error } {
+    let bytes = std.sys.Random.bytes(n) catch { _ => fail decide.fault.failure("cannot read random bytes") }
+    std.enc.hex_str(bytes)
+}
+
+/// Replaces payload members that carry inline image bytes.
+priv fn omit_image_data(move payload: decide.json.Json) -> decide.json.Json {
+    if payload.take("assets") is .Some(assets) {
+        let copied = decide.json.object()
+        for m in move assets.into_members() {
+            let decide.json.Member { key, value } = move m
+            let note = match value.str_at("data_base64") {
+                .Some(data) => omitted(data)
+                .None => ""
+            }
+            if !note.is_empty() { value.set("data_base64", .Str(move note)) }
+            copied.append(key, move value)
+        }
+        payload.set("assets", move copied)
+    }
+    for key in ["state", "questions"] {
+        if payload.take(key) is .Some(v) { payload.set(key, omit_parts(move v)) }
+    }
+    payload
+}
+
+priv fn omit_parts(move value: decide.json.Json) -> decide.json.Json {
+    if value.is_str("type", "image_url") {
+        if data_url_note(value) is .Some(note) {
+            let url = decide.json.object()
+            url.set("url", .Str(note.clone()))
+            value.set("image_url", move url)
+            return value
+        }
+    }
+    match move value {
+        .List(items) => {
+            let out: Vec<decide.json.Json> = []
+            for item in move items { out.push(omit_parts(move item)) }
+            .List(move out)
+        }
+        .Obj(members) => {
+            let out = decide.json.object()
+            for m in move members {
+                let decide.json.Member { key, value: v } = move m
+                out.append(key, omit_parts(move v))
+            }
+            out
+        }
+        other => other
+    }
+}
+
+priv fn data_url_note(part: decide.json.Json) -> Option<str> {
+    let .Some(image) = part.get("image_url") else { return .None }
+    let .Some(url) = image.str_at("url") else { return .None }
+    if !url.starts_with("data:image/") { return .None }
+    let marker = ";base64,"
+    let at = url.find(marker) catch { std.NotFound { .. } => return .None }
+    .Some("${url[..at].clone()}$marker${omitted(url[at + marker.len()..])}")
+}
+
+priv fn omitted(data: str) -> str {
+    let padding: u64 = 0
+    while padding < 2 && padding < data.len() && data.byte(data.len() - 1 - padding) == '=' { padding += 1 }
+    let size = data.len() / 4 * 3
+    "[omitted: ${if size > padding { size - padding } else { 0 }} image bytes]"
+}

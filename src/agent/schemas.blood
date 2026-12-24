@@ -1,0 +1,320 @@
+/// The advertised tools: names, descriptions and JSON schemas.
+namespace decide.agent
+
+const INSTRUCTIONS: str = "Decide calls TypeSafe Jev and other typed decision models. Use capabilities first to inspect the configured provider/model and process permissions offline. models explicitly queries its catalog, not inference. Decision calls send authorized state to the provider and may be billed; never retry uncertain calls automatically. Model answers never authorize downstream actions. Use noul for yes/no probability, choice for classification, score for a rubric, box for image localization, and systemone for independent named questions. Keep native state, instructions, criteria, questions, and assets. Results preserve answers, probabilities, confidence, legend, model, and usage. Optional policy adds client-owned _decide.gate metadata, or _decide.gates for a policy array; rejected gates are valid results, not tool errors. dryRun validates and previews supplied private content without an API call or a key, omitting inline image bytes. Images and box require process-level experimental opt-in and a supporting provider/model. Inline PNG/JPEG assets never read local paths or fetch URLs. Box has no not-found result; pair it with a presence noul. Provider, endpoint, compression, and experimental permissions are configured outside tool arguments. The embedded CLI usage skill is available as the resource decide://skills/decide; it is separate from these MCP tool schemas."
+
+const KINDS: [str; 5] = ["noul", "choice", "score", "box", "systemone"]
+const PRIMITIVES: [str; 4] = ["noul", "choice", "score", "box"]
+
+pub struct Tool {
+    pub name: str
+    pub input: decide.json.Json
+    /// The entry listed to clients.
+    pub listing: decide.json.Json
+}
+
+priv fn typed(kind: str) -> decide.json.Json {
+    let out = decide.json.object()
+    out.set("type", decide.json.text(kind))
+    out
+}
+
+priv fn described(move schema: decide.json.Json, description: str) -> decide.json.Json {
+    schema.set("description", decide.json.text(description))
+    schema
+}
+
+priv fn text(description: str) -> decide.json.Json { described(typed("string"), description) }
+
+/// An object schema with the given required members.
+priv fn object(move properties: decide.json.Json, required: [str]) -> decide.json.Json {
+    let out = typed("object")
+    out.set("properties", move properties)
+    if required.len() > 0 { out.set("required", decide.json.texts(required)) }
+    out
+}
+
+priv fn needs_members(names: [str]) -> decide.json.Json {
+    let out = decide.json.object()
+    out.set("required", decide.json.texts(names))
+    out
+}
+
+priv fn constant(value: str) -> decide.json.Json {
+    let out = decide.json.object()
+    out.set("const", decide.json.text(value))
+    out
+}
+
+priv fn any_of(move options: Vec<decide.json.Json>) -> decide.json.Json {
+    let out = decide.json.object()
+    out.set("anyOf", .List(move options))
+    out
+}
+
+priv fn at_least(move schema: decide.json.Json, key: str, n: u64) -> decide.json.Json {
+    schema.set(key, decide.json.uint(n))
+    schema
+}
+
+priv fn array_of(move items: decide.json.Json) -> decide.json.Json {
+    let out = typed("array")
+    out.set("items", move items)
+    out
+}
+
+priv fn members(move pairs: Vec<(str, decide.json.Json)>) -> decide.json.Json {
+    let out = decide.json.object()
+    for pair in move pairs {
+        let (name, schema) = move pair
+        out.set(name, move schema)
+    }
+    out
+}
+
+priv fn closed(move schema: decide.json.Json) -> decide.json.Json {
+    schema.set("additionalProperties", .Bool(false))
+    schema
+}
+
+priv fn model_schema() -> decide.json.Json {
+    at_least(text("Optional model override within the configured provider. Use models to query its native catalog; capabilities checks local support for a pin. Never switches providers."), "minLength", 1)
+}
+
+/// Text, object, array or null.
+priv fn entry(description: str) -> decide.json.Json {
+    described(any_of([typed("string"), typed("object"), typed("array"), typed("null")]), description)
+}
+
+priv fn content(description: str) -> decide.json.Json {
+    described(any_of([typed("string"), typed("object"), typed("array")]), description)
+}
+
+priv fn state_schema() -> decide.json.Json { content("Native state: text, object, or array, sent verbatim. Strings never read files.") }
+
+priv fn assets_schema() -> decide.json.Json {
+    let format = typed("string")
+    format.set("enum", decide.json.texts(["png", "jpg", "jpeg"]))
+    let kind = typed("string")
+    kind.set("const", decide.json.text("image"))
+    let asset = object(members([
+        ("type", move kind)
+        ("format", move format)
+        ("data_base64", text("Standard padded base64 PNG/JPEG bytes, no data URL or whitespace. Each dimension 280..1568 for TypeSafe/custom or 256..1568 for AIMLAPI/OpenRouter; OpenRouter also requires 78,400 pixels total. At most 16 MiB decoded. Provider image support is configured outside tools."))
+    ]), ["format", "data_base64"])
+    let out = at_least(typed("object"), "minProperties", 1)
+    out.set("additionalProperties", move asset)
+    described(move out, "Images keyed by opaque references used in state, instructions, or criteria. Requires experimental images enabled at server startup. Never local paths.")
+}
+
+priv fn criteria_schema(kind: str) -> decide.json.Json {
+    match kind {
+        "noul" => any_of([
+            closed(object(members([("true", entry("What counts as yes")), ("false", entry("What counts as no"))]), []))
+            typed("null")
+        ])
+        "choice" => {
+            let out = at_least(at_least(typed("object"), "minProperties", 1), "maxProperties", 255)
+            out.set("additionalProperties", entry("Criterion description, including structured examples or image references"))
+            out
+        }
+        _ => at_least(at_least(array_of(content("Ordered level description, zero-based. Score may be fractional.")), "minItems", 1), "maxItems", 10)
+    }
+}
+
+priv fn question_schema() -> decide.json.Json {
+    let kinds: Vec<decide.json.Json> = []
+    for kind in PRIMITIVES {
+        let properties = members([("type", constant(kind)), ("instructions", entry("Native instructions: text, object, array, or null"))])
+        let required: Vec<str> = ["type"]
+        if kind != "box" {
+            properties.set("criteria", criteria_schema(kind))
+            if kind != "noul" { required.push("criteria") }
+        }
+        let q = object(move properties, required)
+        if kind == "box" { q.set("not", needs_members(["criteria"])) }
+        kinds.push(move q)
+    }
+    let out = decide.json.object()
+    out.set("oneOf", .List(move kinds))
+    out
+}
+
+priv fn policy_schema() -> decide.json.Json {
+    let rules = closed(object(members([
+        ("answer", text("Named question to gate. Required when there are multiple questions."))
+        ("atLeast", bound("Minimum noul probability or score"))
+        ("atMost", bound("Maximum noul probability or score"))
+        ("is", described(any_of([typed("string"), at_least(array_of(typed("string")), "minItems", 1)]), "Declared choice key, or several keys of which the answer must be one"))
+        ("minConfidence", at_least(bound("Minimum confidence for choice, score, or box. Noul uses atLeast or atMost instead."), "maximum", 1))
+    ]), []))
+    rules.set("anyOf", .List([needs_members(["atLeast"]), needs_members(["atMost"]), needs_members(["is"]), needs_members(["minConfidence"])]))
+    let several = at_least(at_least(array_of(rules.clone()), "minItems", 1), "maxItems", decide.decision.MAX_POLICIES)
+    described(any_of([move rules, move several]), "Optional local acceptance rules: one policy object or a non-empty array. Each policy needs at least one rule. Every rule must pass. Missing confidence fails closed.")
+}
+
+priv fn bound(description: str) -> decide.json.Json { at_least(described(typed("number"), description), "minimum", 0) }
+
+priv fn count() -> decide.json.Json { at_least(typed("integer"), "minimum", 0) }
+
+priv fn capabilities_output() -> decide.json.Json {
+    let images = typed("string")
+    images.set("enum", decide.json.texts(["none", "multipart", "base64", "parts"]))
+    let kinds = typed("string")
+    kinds.set("enum", decide.json.texts(PRIMITIVES))
+    let verified = decide.json.object()
+    verified.set("const", .Bool(false))
+    strict([
+        ("provider", typed("string"))
+        ("family", typed("string"))
+        ("model", typed("string"))
+        ("capabilities", strict([
+            ("images", move images)
+            ("box", typed("boolean"))
+            ("longContext", typed("boolean"))
+            ("models", typed("boolean"))
+            ("compression", array_of(typed("string")))
+        ]))
+        ("permissions", strict([("experimentalImages", typed("boolean")), ("longContext", typed("boolean")), ("compression", typed("string"))]))
+        ("available", strict([("images", typed("boolean")), ("box", typed("boolean")), ("longContext", typed("boolean"))]))
+        ("questionTypes", array_of(move kinds))
+        ("limits", strict([("bodyBytes", count()), ("imageBytes", count()), ("contentDepth", count())]))
+        ("verified", move verified)
+    ])
+}
+
+/// An object schema that requires every property.
+priv fn strict(move pairs: Vec<(str, decide.json.Json)>) -> decide.json.Json {
+    let names = [pair.0.clone() for pair in pairs]
+    names.sort()
+    object(members(move pairs), names)
+}
+
+/// Describes validated decisions without requiring optional provider metadata. Confidence is kept
+/// as returned; only an explicit confidence gate checks it.
+priv fn decision_output(kind: str) -> decide.json.Json {
+    let answers: Vec<decide.json.Json> = []
+    for primitive in PRIMITIVES {
+        if kind != "systemone" && kind != primitive { continue }
+        let value = match primitive {
+            "noul" => at_least(bounded(), "maximum", 1)
+            "score" => at_least(bounded(), "maximum", 9)
+            "choice" => typed("string")
+            _ => {
+                let edges = decide.json.object()
+                for edge in ["top", "bottom", "left", "right"] { edges.set(edge, at_least(bounded(), "maximum", 1)) }
+                object(move edges, ["top", "bottom", "left", "right"])
+            }
+        }
+        answers.push(object(members([
+            (primitive.clone(), move value)
+            ("type", constant(primitive))
+            ("confidence", described(decide.json.object(), "Provider confidence, possibly absent or null. Invalid confidence fails an explicit minConfidence gate, even at zero."))
+            ("probabilities", described(decide.json.object(), "Native probability metadata when returned"))
+            ("legend", described(decide.json.object(), "Native score rubric when returned"))
+        ]), [primitive.clone()]))
+    }
+    let named = at_least(typed("object"), "minProperties", 1)
+    named.set("additionalProperties", any_of(move answers))
+    let response = needs_members(["answers"])
+    response.set("properties", members([("answers", move named)]))
+    let preview = needs_members(["provider", "model", "request", "headers", "bodyBytes", "uncompressedBodyBytes", "compression", "uploads"])
+    preview.set("properties", members([
+        ("provider", typed("string"))
+        ("model", typed("string"))
+        ("request", typed("object"))
+        ("headers", typed("object"))
+        ("bodyBytes", count())
+        ("uncompressedBodyBytes", count())
+        ("compression", typed("string"))
+        ("uploads", typed("array"))
+    ]))
+    let out = described(typed("object"), "Native decision response with optional _decide gate metadata, or an offline dryRun preview. Provider extension fields are retained.")
+    out.set("anyOf", .List([move response, move preview]))
+    out
+}
+
+priv fn bounded() -> decide.json.Json { at_least(typed("number"), "minimum", 0) }
+
+/// One side of a model catalog: a named array whose entries carry an identifier.
+priv fn catalog(list: str, id: str) -> decide.json.Json {
+    let out = needs_members([list.clone()])
+    out.set("properties", members([(list.clone(), array_of(object(members([(id.clone(), typed("string"))]), [id.clone()])))]))
+    out
+}
+
+priv fn tool(name: str, title: str, description: str, move input: decide.json.Json, move output: decide.json.Json, open_world: bool, idempotent: bool) -> Tool {
+    let annotations = decide.json.object()
+    annotations.set("readOnlyHint", .Bool(true))
+    annotations.set("destructiveHint", .Bool(false))
+    annotations.set("openWorldHint", .Bool(open_world))
+    annotations.set("idempotentHint", .Bool(idempotent))
+    let listing = decide.json.object()
+    listing.set("name", decide.json.text(name))
+    listing.set("title", decide.json.text(title))
+    listing.set("description", decide.json.text(description))
+    listing.set("annotations", move annotations)
+    listing.set("inputSchema", input.clone())
+    listing.set("outputSchema", move output)
+    Tool { name: name.clone(), input: move input, listing: move listing }
+}
+
+priv fn purpose(kind: str) -> str {
+    match kind {
+        "noul" => "Ask the selected decision model a yes/no question for urgency, presence, verification, or independent tagging. Returns answers.answer.noul, a probability from 0 to 1, not a boolean or confidence. Optional true/false criteria clarify the boundary."
+        "choice" => "Classify or route supplied evidence with the selected decision model. Selects exactly one of 1..255 criteria keys and retains probabilities and confidence. Use several nouls for independent labels, not one choice."
+        "score" => "Rate severity, relevance, or quality against ordered criteria levels with the selected decision model. Returns a zero-based score that can be fractional, plus any probabilities, confidence, and legend."
+        "box" => "Locate one target in an image with Jev by TypeSafe AI. Experimental; requires supporting provider/model, server image opt-in, and inline image bytes. Returns normalized top/bottom/left/right edges. No not-found result: pair with a presence noul."
+        _ => "Ask the selected decision model independent named questions against shared evidence in one request. Check capabilities for supported question types. Retains native fields and extensions. Questions cannot consume each other's answers. Multi-question gates require policy.answer."
+    }
+}
+
+priv fn decision_tool(kind: str) -> Tool {
+    let properties = members([
+        ("model", model_schema())
+        ("policy", policy_schema())
+        ("dryRun", described(typed("boolean"), "Validate and preview private supplied content without credentials or a network request. Inline image bytes are replaced by their size."))
+    ])
+    let required: Vec<str> = []
+    if kind == "systemone" {
+        let questions = at_least(typed("object"), "minProperties", 1)
+        questions.set("additionalProperties", question_schema())
+        properties.set("request", described(object(members([
+            ("state", state_schema())
+            ("questions", move questions)
+            ("model", text("Model, unless overridden by the tool argument"))
+            ("assets", assets_schema())
+        ]), ["state", "questions"]), "Complete native System One request. Unknown members are forwarded unchanged."))
+        required.push("request")
+    } else {
+        properties.set("state", state_schema())
+        properties.set("instructions", entry("Native instructions, with optional structured JSON or image references"))
+        properties.set("assets", assets_schema())
+        required.push("state")
+        if kind != "box" { properties.set("criteria", criteria_schema(kind)) }
+        if kind == "choice" || kind == "score" { required.push("criteria") }
+    }
+    let description = "${purpose(kind)} Sends authorized evidence to the configured provider and may be billed unless dryRun is true. No automatic retries."
+    tool(kind, "Decide $kind", description, closed(object(move properties, required)), decision_output(kind), true, false)
+}
+
+/// Every tool, sorted by name as clients list them.
+pub fn tools() -> Vec<Tool> {
+    let models_output = typed("object")
+    models_output.set("anyOf", .List([catalog("models", "name"), catalog("data", "id")]))
+    let out = [
+        tool(
+            "capabilities", "Decide capabilities"
+            "Inspect Decide's effective provider/model, supported question types, image and Box permissions, long-context opt-in, compression, and local byte limits. Offline: no API call, key lookup, or verification of live availability. Optional model checks a pin without changing server settings."
+            closed(object(members([("model", model_schema())]), [])), capabilities_output(), false, true
+        )
+        tool(
+            "models", "Decide model catalog"
+            "Query the configured provider's native model catalog with its configured credential. Check capabilities.models for support. Catalogs can include models that do not serve decisions. Sends a GET, not billable inference; never changes provider or settings."
+            closed(object(decide.json.object(), [])), move models_output, true, true
+        )
+    ]
+    for kind in KINDS { out.push(decision_tool(kind)) }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}

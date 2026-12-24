@@ -1,0 +1,21 @@
+namespace decide.jev
+
+pub fn validate_compression(mode: str, capabilities: Capabilities) fails { decide.fault.Error } {
+    if mode == "none" { return }
+    if mode != "gzip" && mode != "x-gzip" && mode != "zstd" {
+        fail decide.fault.usage("compression must be none, gzip, x-gzip, or zstd")
+    }
+    if !capabilities.compression {
+        fail decide.fault.usage("request compression is supported only on official/custom routes")
+    }
+}
+
+/// Keeps both the original and the encoded body within the API limit.
+/// The one-shot zstd window is 4 MiB, under the API's 8 MiB cap.
+pub fn compress_body(move body: Vec<u8>, mode: str) -> Vec<u8> fails { decide.fault.Error } {
+    if body.len() > MAX_BYTES { fail decide.fault.usage("uncompressed request exceeds 32 MiB") }
+    if mode == "none" { return body }
+    let out = if mode == "zstd" { std.compress.zstd.compress(body) } else { std.compress.gzip.compress(body) }
+    if out.len() > MAX_BYTES { fail decide.fault.usage("compressed request exceeds 32 MiB") }
+    out
+}
