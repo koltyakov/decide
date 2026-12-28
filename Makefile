@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help deps deps-update skill check lint test build smoke install uninstall release-local release-check signing-test actionlint ci
+.PHONY: help deps deps-update skill check lint test build smoke install uninstall release-local release-check signing-test upstream-test actionlint ci
 
 BLOOD ?= blood
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -24,6 +24,7 @@ help:
 	@echo "make release-local        Build and verify a release bundle for this platform"
 	@echo "make release-check        Verify the existing release bundle"
 	@echo "make signing-test         Exercise the macOS signing script with simulated Apple tools"
+	@echo "make upstream-test        Exercise the Blood advisory check with a simulated gh"
 	@echo "make actionlint           Lint GitHub workflows; needs Docker"
 	@echo "make ci                   Run all local checks"
 
@@ -73,7 +74,10 @@ release-check:
 signing-test:
 	bash scripts/test-macos-signing.sh
 
+upstream-test:
+	bash scripts/test-check-upstream.sh
+
 actionlint:
 	docker run --rm -v "$(CURDIR):/repo:ro" -w /repo $(ACTIONLINT_IMAGE)
 
-ci: check lint test smoke release-local signing-test actionlint
+ci: check lint test smoke release-local signing-test upstream-test actionlint

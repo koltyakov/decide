@@ -55,7 +55,7 @@ Batch reads JSONL states independently of its output writer. Up to `jobs` worker
 - Batches and MCP servers reuse connections to the same origin. Each new connection checks the server's certificate, and one opened for a host name is never used for another. Idle connections close after 4 seconds, before common servers drop them. If a server closes one just as a decision is sent, that decision fails and is not sent again. Only a catalog GET that got no reply on a reused connection is repeated, once.
 - Certificate failures have their own messages, separate from outages. The key is sent only after the server's certificate is accepted.
 - Keys are not wiped from memory after use. Blood's HTTP client keeps its own copies, which Decide cannot clear.
-- Certificate revocation, post-quantum key exchange, and an audit of the TLS code depend on Blood. A weekly workflow runs `scripts/check-upstream.sh`, which fails on Blood security advisories newer than the pinned release or a pin more than 30 days behind.
+- Certificate revocation, post-quantum key exchange, and an audit of the TLS code depend on Blood. A weekly workflow runs `scripts/check-upstream.sh`, which fails on Blood security advisories that affect the pinned version, or whose affected versions are unclear, and on a pin more than 30 days behind.
 - Provider error bodies are not reflected because they can contain private input or credentials.
 - Probability and confidence are distinct. A gate is not permission to perform a downstream action.
 - Build and tests don't install agent configuration, services, or credentials.

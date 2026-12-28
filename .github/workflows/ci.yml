@@ -49,3 +49,4 @@ jobs:
       - uses: ./.github/actions/setup
       - run: make lint actionlint
       - run: bash scripts/test-macos-signing.sh
+      - run: bash scripts/test-check-upstream.sh
