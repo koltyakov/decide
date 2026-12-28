@@ -134,7 +134,7 @@ priv fn App.version(a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
 }
 
 /// The compiler release this source is written for; the manifest pins the same one.
-const TOOLCHAIN: str = "0.0.22"
+const TOOLCHAIN: str = "0.0.26"
 
 priv fn own_checksum() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let path = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .None }

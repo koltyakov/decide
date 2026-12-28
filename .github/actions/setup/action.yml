@@ -10,7 +10,7 @@ runs:
     - name: Install Clang
       if: runner.os == 'macOS'
       shell: bash
-      # Blood 0.0.22 does not build with Apple's Clang.
+      # Blood 0.0.26 does not build with Apple's Clang.
       run: |
         brew install --quiet llvm@20
         echo "BLOOD_CC=$(brew --prefix llvm@20)/bin/clang" >> "$GITHUB_ENV"

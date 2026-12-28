@@ -68,7 +68,7 @@ Read the relevant implementation before changing a documented contract. Distingu
 
 Tests are not required for every change. Run relevant tests when requested or when the change warrants them. Prefer behavioral tests in a sibling `*_tests.blood` file, with in-memory layers such as `std.sys.MemFs`, `std.sys.Stdio.Capture`, and `http.Client.Stub`. Use loopback servers, as `src/net_tests.blood` does, only for behavior a stub cannot show. Cover invalid input, malformed responses, cancellation, and failure behavior, not just successful requests. Tests must not require live credentials or paid calls.
 
-Blood 0.0.22 has no formatter, so match the surrounding style. Linting is mandatory. After the final edits, run and verify:
+Blood 0.0.26 has no formatter, so match the surrounding style. Linting is mandatory. After the final edits, run and verify:
 
 ```sh
 make check

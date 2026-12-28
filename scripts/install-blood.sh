@@ -5,10 +5,10 @@ cd "$(dirname "$0")/.."
 dir=${1:?expected an installation directory}
 version=$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' package.blood)
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64) file=macos-arm64.tar.gz sha=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 ;;
-  Linux-aarch64) file=linux-arm64.tar.gz sha=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;;
-  Linux-x86_64) file=linux-x86_64.tar.gz sha=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
-  MINGW*-x86_64 | MSYS*-x86_64) file=windows-x86_64.zip sha=52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff ;;
+  Darwin-arm64) file=macos-arm64.tar.gz sha=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
+  Linux-aarch64) file=linux-arm64.tar.gz sha=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+  Linux-x86_64) file=linux-x86_64.tar.gz sha=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+  MINGW*-x86_64 | MSYS*-x86_64) file=windows-x86_64.zip sha=99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb ;;
   *) echo "Blood has no toolchain for $(uname -sm)" >&2; exit 1 ;;
 esac
 mkdir -p "$dir"

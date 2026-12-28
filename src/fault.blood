@@ -31,6 +31,7 @@ pub fn cause(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "no such file or directory"
         .Denied => "permission denied"
+        .NotPermitted => "operation not permitted"
         .Exists => "file exists"
         .NotDir => "not a directory"
         .IsDir => "is a directory"

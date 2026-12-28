@@ -17,7 +17,7 @@ tmp/
 research_nores/
 reports/
 
-# Blood package cache and build store (package.lock is tracked)
+# Package cache and build store of Blood before 0.0.23 (package.lock is tracked)
 .blood/
 
 # Local builds

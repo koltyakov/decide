@@ -137,7 +137,7 @@ Batch validates the recipe once, reuses it for each JSONL state, preserves input
 
 ## Build and test
 
-Requires the Blood version pinned in [`package.blood`](package.blood) and Clang 16 or newer. Apple's Clang does not work with Blood 0.0.22, so on macOS install LLVM and point `BLOOD_CC` at it:
+Requires the Blood version pinned in [`package.blood`](package.blood) and Clang 16 or newer. Apple's Clang does not work with Blood 0.0.26, so on macOS install LLVM and point `BLOOD_CC` at it:
 
 ```sh
 brew install llvm@20

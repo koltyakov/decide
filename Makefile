@@ -40,7 +40,7 @@ check:
 	$(BLOOD) check
 
 lint:
-	@$(BLOOD) lint --json | grep -q '"warnings":0,' || { $(BLOOD) lint | grep warning; exit 1; }
+	@$(BLOOD) lint --json | grep -q '"errors":0,"warnings":0,' || { $(BLOOD) lint 2>&1 | grep -v ' advice lint'; exit 1; }
 
 test:
 	$(BLOOD) test
